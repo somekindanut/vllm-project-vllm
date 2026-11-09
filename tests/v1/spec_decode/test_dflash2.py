@@ -22,6 +22,7 @@ from vllm.v1.watermarking.spec_decode import DraftWatermarker
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.lilicorr.speculator import LiLiCorrSpeculator
 
 
 @pytest.mark.parametrize("block_size", [5, 8])
@@ -1070,3 +1071,46 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
         ),
     ):
         torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
+def _block_steps_config(narrow: bool, schedule):
+    return SimpleNamespace(
+        narrow_dflash_draft_block=narrow,
+        num_speculative_tokens_per_batch_size=schedule,
+        uses_dynamic_speculative_decoding=lambda: schedule is not None,
+    )
+
+
+@pytest.mark.parametrize(
+    "narrow,schedule,expected",
+    [
+        (False, [(1, 8, 7), (9, 64, 3), (65, 128, 1)], [7]),
+        (True, None, [7]),
+        (True, [(1, 8, 7), (9, 64, 3), (65, 128, 1)], [1, 3, 7]),
+        (True, [(1, 128, 0)], [7]),
+    ],
+)
+def test_draft_block_steps_follow_the_schedule(narrow, schedule, expected):
+    spec = SimpleNamespace(
+        num_speculative_steps=7,
+        max_num_reqs=128,
+        _supports_narrow_draft_block=True,
+        _speculator_name="DFlash",
+    )
+    config = _block_steps_config(narrow, schedule)
+    assert DFlashSpeculator._get_draft_block_steps(spec, config) == expected
+
+
+def test_narrow_draft_block_rejects_unsupported_speculators():
+    assert not DFlash2Speculator._supports_narrow_draft_block
+    assert not LiLiCorrSpeculator._supports_narrow_draft_block
+    spec = SimpleNamespace(
+        num_speculative_steps=7,
+        max_num_reqs=8,
+        _supports_narrow_draft_block=False,
+        _speculator_name="LiLiCorr",
+    )
+    with pytest.raises(ValueError, match="not supported for LiLiCorr"):
+        DFlashSpeculator._get_draft_block_steps(
+            spec, _block_steps_config(True, [(1, 8, 3)])
+        )
