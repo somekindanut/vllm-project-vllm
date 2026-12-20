@@ -470,6 +470,7 @@ def pair_factory(
     decoder_block_size: int = BLOCK_SIZE,
     producer_kv_heads: int = KV_HEADS,
     decoder_kv_heads: int = KV_HEADS,
+    decoder_dtype: str = "float16",
     producer_page_size_padded: int | None = None,
     producer_tp_size: int = 1,
     producer_tp_ranks: list[int] | None = None,
@@ -489,6 +490,7 @@ def pair_factory(
         kv_connector="MooncakePullConnector",
         kv_role="kv_consumer",
         block_size=decoder_block_size,
+        dtype=decoder_dtype,
     )
 
     producer_cache_config, producer_caches = allocate_layer(
@@ -930,6 +932,7 @@ async def has_read_done(producer: MooncakePullConnectorWorker, transfer_id: str)
             False,
             id="padded-heads",
         ),
+        pytest.param({"decoder_dtype": "bfloat16"}, True, id="model-dtype"),
     ],
 )
 @pytest.mark.asyncio
