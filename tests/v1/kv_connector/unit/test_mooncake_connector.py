@@ -2209,7 +2209,7 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
             response = producer._xfer_resp_decoder.decode(payload)
             assert response.status == MooncakeXferResponseStatus.FINISH
             assert not response.ok_reqs
-            assert not response.err_reqs
+            assert response.err_reqs == ["d-req-1"]
         finally:
             producer.shutdown()
             producer.is_kv_consumer = True
@@ -4655,3 +4655,76 @@ async def test_send_kv_to_decode_bounds_admission_and_rechecks_expiry():
             producer.sender_loop = origin_loop
             producer.shutdown()
             _stub_worker_shutdown(producer, lambda: None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+async def test_orphan_pull_placeholder_is_reclaimed(monkeypatch):
+    """A decoder-created placeholder expires instead of living forever."""
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "0")
+    with mooncake_register_worker(
+        _make_test_kv_cache_config(), kv_role="kv_producer"
+    ) as (worker, _):
+        try:
+            worker.kv_caches_base_addr = [0x1000]
+            worker.block_len_per_layer = [256]
+            worker.kv_block_len_per_layer = [256]
+            worker.registered_layer_names = ["model.layers.0.self_attn"]
+            worker.registered_layer_indices = [0]
+            meta = _xfer_meta(
+                [_region(0x2000, row_offset=-1, layer_name="model.layers.0.self_attn")],
+                {"d-req": ("xfer-orphan", [[1]])},
+            )
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            await worker.send_kv_to_decode(b"d", sock, meta)
+
+            send_meta = worker.reqs_need_send["xfer-orphan"]
+            assert send_meta.expire_time != float("inf")
+            while send_meta.expire_time >= time.perf_counter():
+                await asyncio.sleep(0)
+            worker._expire_sends()
+            assert "xfer-orphan" not in worker.reqs_need_send
+        finally:
+            worker.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+async def test_pull_wait_wakes_on_dropped_transfer(monkeypatch):
+    """Dropping a transfer answers the waiting decoder instead of stranding it."""
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "30")
+    with mooncake_register_worker(
+        _make_test_kv_cache_config(), kv_role="kv_producer"
+    ) as (worker, _):
+        try:
+            worker.kv_caches_base_addr = [0x1000]
+            worker.block_len_per_layer = [256]
+            worker.kv_block_len_per_layer = [256]
+            worker.registered_layer_names = ["model.layers.0.self_attn"]
+            worker.registered_layer_indices = [0]
+            meta = _xfer_meta(
+                [_region(0x2000, row_offset=-1, layer_name="model.layers.0.self_attn")],
+                {"d-req": ("xfer-abort", [[1]])},
+            )
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            with patch.object(worker, "_send_blocks") as send:
+                pull = asyncio.create_task(worker.send_kv_to_decode(b"d", sock, meta))
+                while "xfer-abort" not in worker.reqs_need_send:
+                    await asyncio.sleep(0)
+                worker.reqs_need_send["xfer-abort"].expire_time = (
+                    time.perf_counter() - 1
+                )
+                worker._expire_sends()
+                assert "xfer-abort" not in worker.reqs_need_send
+                await asyncio.wait_for(pull, timeout=5)
+                send.assert_not_called()
+
+            response = worker._xfer_resp_decoder.decode(
+                sock.send_multipart.call_args.args[0][1]
+            )
+            assert response.err_reqs == ["d-req"]
+            assert response.err_msg == (
+                "The prefiller released this transfer before handing out its blocks."
+            )
+        finally:
+            worker.shutdown()
