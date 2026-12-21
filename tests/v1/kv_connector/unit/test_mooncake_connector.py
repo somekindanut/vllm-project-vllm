@@ -4651,6 +4651,10 @@ async def test_send_kv_to_decode_bounds_admission_and_rechecks_expiry():
             )
             assert resp.status == MooncakeXferResponseStatus.FINISH
             assert not resp.ok_reqs
+            assert resp.err_reqs == ["d-q"]
+            assert resp.err_msg == (
+                "The prefiller released this transfer before sending it."
+            )
         finally:
             producer.sender_loop = origin_loop
             producer.shutdown()
@@ -4680,8 +4684,7 @@ async def test_orphan_pull_placeholder_is_reclaimed(monkeypatch):
 
             send_meta = worker.reqs_need_send["xfer-orphan"]
             assert send_meta.expire_time != float("inf")
-            while send_meta.expire_time >= time.perf_counter():
-                await asyncio.sleep(0)
+            send_meta.expire_time = time.perf_counter() - 1
             worker._expire_sends()
             assert "xfer-orphan" not in worker.reqs_need_send
         finally:
@@ -4707,10 +4710,20 @@ async def test_pull_wait_wakes_on_dropped_transfer(monkeypatch):
                 {"d-req": ("xfer-abort", [[1]])},
             )
             sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
-            with patch.object(worker, "_send_blocks") as send:
+            wait_started = asyncio.Event()
+            original_wait = worker._wait_for_blocks
+
+            async def wait_for_blocks(*args, **kwargs):
+                wait_started.set()
+                return await original_wait(*args, **kwargs)
+
+            with (
+                patch.object(worker, "_send_blocks") as send,
+                patch.object(worker, "_wait_for_blocks", side_effect=wait_for_blocks),
+            ):
                 pull = asyncio.create_task(worker.send_kv_to_decode(b"d", sock, meta))
-                while "xfer-abort" not in worker.reqs_need_send:
-                    await asyncio.sleep(0)
+                await asyncio.wait_for(wait_started.wait(), timeout=5)
+                assert "xfer-abort" in worker.reqs_need_send
                 worker.reqs_need_send["xfer-abort"].expire_time = (
                     time.perf_counter() - 1
                 )

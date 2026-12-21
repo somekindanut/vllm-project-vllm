@@ -412,21 +412,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             )
         await self._handle_pull_request(identity, sock, message)
 
-    async def _wait_for_blocks(
-        self, d_req_id: ReqId, send_meta: SendBlockMeta
-    ) -> tuple[ReqId, SendBlockMeta]:
-        """Wait for the prefiller's blocks, or for the request being dropped."""
-        wait_tasks = {
-            asyncio.create_task(send_meta.ready.wait()),
-            asyncio.create_task(send_meta.aborted.wait()),
-        }
-        try:
-            await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in wait_tasks:
-                task.cancel()
-        return d_req_id, send_meta
-
     def _cached_local_transfer_regions(
         self,
     ) -> tuple[list[TransferRegion], str | None]:

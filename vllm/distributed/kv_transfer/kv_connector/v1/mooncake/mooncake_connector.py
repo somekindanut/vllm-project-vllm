@@ -2890,23 +2890,8 @@ class MooncakeConnectorWorker:
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
 
-        async def wait_and_ret(
-            d_req_id: ReqId, send_meta: SendBlockMeta
-        ) -> tuple[ReqId, SendBlockMeta]:
-            """Wait for the blocks, or for the prefiller dropping the transfer."""
-            wait_tasks = {
-                asyncio.create_task(send_meta.ready.wait()),
-                asyncio.create_task(send_meta.aborted.wait()),
-            }
-            try:
-                await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                for task in wait_tasks:
-                    task.cancel()
-            return d_req_id, send_meta
-
         wait_tasks = [
-            asyncio.create_task(wait_and_ret(d_req_id, send_meta))
+            asyncio.create_task(self._wait_for_blocks(d_req_id, send_meta))
             for d_req_id, send_meta in pending_reqs.items()
         ]
 
@@ -2942,6 +2927,7 @@ class MooncakeConnectorWorker:
                 )
                 done_reqs: list[tuple[ReqId, SendBlockMeta]] = []
                 aborted_reqs: list[ReqId] = []
+                dropped_reqs: list[ReqId] = []
                 for task in done:
                     d_req_id, send_meta = task.result()
                     del pending_reqs[d_req_id]
@@ -2970,11 +2956,12 @@ class MooncakeConnectorWorker:
                                         meta.remote_pcp_size,
                                     )
                             else:
-                                # Otherwise (expired, very unlikely), just forget it.
+                                # The transfer was dropped while waiting for admission.
                                 logger.warning(
                                     "Request %s expired before sending on P side.",
                                     d_req_id,
                                 )
+                                dropped_reqs.append(d_req_id)
 
                         (
                             src_ptrs,
@@ -2988,6 +2975,13 @@ class MooncakeConnectorWorker:
                             local_regions,
                             remote_regions,
                         )
+                        if dropped_reqs:
+                            err_reqs = [*err_reqs, *dropped_reqs]
+                            err_msg = (
+                                err_msg
+                                or "The prefiller released this transfer before "
+                                "sending it."
+                            )
                         if aborted_reqs:
                             err_reqs = [*err_reqs, *aborted_reqs]
                             err_msg = (
@@ -3671,6 +3665,22 @@ class MooncakeConnectorWorker:
 
     def _on_transfer_dropped(self, transfer_id: TransferId) -> None:
         """Hook called after a transfer leaves reqs_need_send."""
+
+    async def _wait_for_blocks(
+        self, d_req_id: ReqId, send_meta: SendBlockMeta
+    ) -> tuple[ReqId, SendBlockMeta]:
+        """Wait for the prefiller's blocks, or for the transfer being dropped."""
+        wait_tasks = {
+            asyncio.create_task(send_meta.ready.wait()),
+            asyncio.create_task(send_meta.aborted.wait()),
+        }
+        try:
+            await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in wait_tasks:
+                task.cancel()
+            await asyncio.gather(*wait_tasks, return_exceptions=True)
+        return d_req_id, send_meta
 
     async def _expire_sends_periodically(self) -> None:
         while True:
