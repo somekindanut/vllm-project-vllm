@@ -11,10 +11,21 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
 )
+from tests.v1.kv_connector.unit.utils import (
+    allocate_kv_caches,
+    as_single_stage,
+    create_vllm_config,
+)
+from vllm.config import set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     TransferJob,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
+from vllm.forward_context import ForwardContext
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -31,6 +42,8 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    ComputeFence,
+    DevicePointers,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadingManager,
@@ -1270,3 +1283,194 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+class _FenceRecordingWorker(OffloadingWorker):
+    def __init__(self) -> None:
+        self.fences: list[ComputeFence] = []
+        self.timeline: list[tuple[str, object]] = []
+
+    def record_compute_fence(self) -> ComputeFence:
+        fence = ComputeFence()
+        self.fences.append(fence)
+        self.timeline.append(("fence", fence))
+        return fence
+
+    def submit_store(
+        self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
+    ) -> bool:
+        self.timeline.append(("store", job_id))
+        return True
+
+    def submit_load(
+        self,
+        job_id: int,
+        src_spec: LoadStoreSpec,
+        device_ptrs: DevicePointers,
+        *,
+        expedited: bool = False,
+        compute_fence: ComputeFence | None = None,
+    ) -> bool:
+        self.timeline.append(("load", (job_id, compute_fence, expedited)))
+        return True
+
+    def get_finished(self) -> list[TransferResult]:
+        return []
+
+    def wait(self, job_ids: set[int]) -> None:
+        self.timeline.append(("wait", frozenset(job_ids)))
+
+    def make_compute_wait(self, job_ids: set[int]) -> None:
+        pass
+
+
+class _FenceRecordingSpec(BareExternalOffloadingSpec):
+    def __init__(self, config: OffloadingConfig) -> None:
+        super().__init__(config)
+        self.recording_worker = _FenceRecordingWorker()
+
+    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+        return self.recording_worker
+
+
+def _make_connector_with_recording_worker() -> tuple[
+    OffloadingConnector, _FenceRecordingWorker
+]:
+    vllm_config = create_vllm_config(
+        block_size=BLOCK_SIZE,
+        max_num_batched_tokens=1000,
+        disable_hybrid_kv_cache_manager=False,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "spec_name": "_FenceRecordingSpec",
+            "spec_module_path": __name__,
+        },
+    )
+    attn_spec = AttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    kv_cache_config, kv_caches = allocate_kv_caches(
+        vllm_config,
+        [make_kv_cache_group(["layer"], attn_spec)],
+        num_blocks=NUM_BLOCKS,
+        device="cpu",
+    )
+    with set_current_vllm_config(vllm_config):
+        connector = OffloadingConnector(
+            vllm_config, KVConnectorRole.WORKER, as_single_stage(kv_cache_config)
+        )
+        connector.register_kv_caches(kv_caches)
+    assert connector.connector_worker is not None
+    assert isinstance(connector.connector_worker.spec, _FenceRecordingSpec)
+    return connector, connector.connector_worker.spec.recording_worker
+
+
+def test_connector_compute_fence_lifecycle():
+    """Fences are recorded at bind only for steps with async loads, shared
+    across all async loads in a step, consumed on transfer start, and replaced
+    or cleared on rebind."""
+    connector, worker = _make_connector_with_recording_worker()
+    fwd_ctx = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+    )
+
+    # Empty, store-only, and sync-only steps record no compute fence.
+    for meta in (_empty_metadata(), _store_metadata(1), _load_metadata(10, sync=True)):
+        connector.handle_preemptions(meta)
+        connector.bind_connector_metadata(meta)
+        connector.start_load_kv(fwd_ctx)
+        connector.wait_for_save()
+        connector.clear_connector_metadata()
+    assert worker.fences == []
+    assert worker.timeline == [
+        ("store", 1),
+        ("load", (10, None, True)),
+        ("wait", frozenset({10})),
+    ]
+    worker.timeline.clear()
+
+    # Mixed step with sync job first and two async jobs afterward: one fence is
+    # recorded and shared across both async jobs, while expedited sync stays
+    # unfenced and is the only job waited on.
+    mixed_meta = OffloadingConnectorMetadata(
+        load_jobs={
+            20: TransferJob(
+                req_id="req-sync",
+                src_spec=LoadStoreSpec(),
+                dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
+                sync=True,
+            ),
+            21: TransferJob(
+                req_id="req-async-1",
+                src_spec=LoadStoreSpec(),
+                dst_spec=GPULoadStoreSpec([1], group_sizes=(1,), block_indices=(0,)),
+                sync=False,
+            ),
+            22: TransferJob(
+                req_id="req-async-2",
+                src_spec=LoadStoreSpec(),
+                dst_spec=GPULoadStoreSpec([2], group_sizes=(1,), block_indices=(0,)),
+                sync=False,
+            ),
+        },
+        store_jobs={},
+    )
+    connector.handle_preemptions(mixed_meta)
+    connector.bind_connector_metadata(mixed_meta)
+    connector.start_load_kv(fwd_ctx)
+    connector.clear_connector_metadata()
+    assert len(worker.fences) == 1
+    mixed_fence = worker.fences[0]
+    assert worker.timeline == [
+        ("fence", mixed_fence),
+        ("load", (20, None, True)),
+        ("load", (21, mixed_fence, False)),
+        ("load", (22, mixed_fence, False)),
+        ("wait", frozenset({20})),
+    ]
+    worker.timeline.clear()
+
+    # Rebinding replaces an abandoned fence, and transfer start consumes it so
+    # a subsequent direct start_kv_transfers does not reuse a stale fence.
+    connector.bind_connector_metadata(_load_metadata(30, sync=False))
+    connector.bind_connector_metadata(_load_metadata(31, sync=False))
+    abandoned, fresh = worker.fences[1], worker.fences[2]
+    assert fresh is not abandoned
+    connector.start_load_kv(fwd_ctx)
+    assert connector.connector_worker is not None
+    connector.connector_worker.start_kv_transfers(_load_metadata(32, sync=False))
+    connector.clear_connector_metadata()
+    assert worker.timeline == [
+        ("fence", abandoned),
+        ("fence", fresh),
+        ("load", (31, fresh, False)),
+        ("load", (32, None, False)),
+    ]
+    worker.timeline.clear()
+
+    # Rebinding to a step with no async loads clears an abandoned fence.
+    connector.bind_connector_metadata(_load_metadata(33, sync=False))
+    connector.bind_connector_metadata(_load_metadata(34, sync=True))
+    connector.connector_worker.start_kv_transfers(_load_metadata(35, sync=False))
+    connector.clear_connector_metadata()
+    assert worker.timeline == [
+        ("fence", worker.fences[3]),
+        ("load", (35, None, False)),
+    ]
+    worker.timeline.clear()
+
+    # Starting transfers with unbound metadata ignores a fence bound to another
+    # step's metadata.
+    connector.bind_connector_metadata(_load_metadata(36, sync=False))
+    connector.connector_worker.start_kv_transfers(_load_metadata(37, sync=False))
+    connector.clear_connector_metadata()
+    assert worker.timeline == [
+        ("fence", worker.fences[4]),
+        ("load", (37, None, False)),
+    ]

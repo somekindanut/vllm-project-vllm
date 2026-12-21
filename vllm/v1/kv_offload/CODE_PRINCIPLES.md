@@ -84,6 +84,9 @@ and boundaries are in [ARCHITECTURE.md](ARCHITECTURE.md).
 - The type carries the role: consumer/producer dataclasses, not booleans or
   `None` checks.
 - No side-channel state; progress travels with the job/result that owns it.
+  Per-step ordering tokens (`ComputeFence`) belong to the worker and stay bound
+  to the metadata of the step that recorded them, consumed once on transfer
+  start.
 - Model each fact once and assert the invariant instead of clamping or keeping a
   second counter.
 - Route invariant updates through one mutator that applies the change and fires

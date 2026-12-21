@@ -15,11 +15,26 @@ import numpy as np
 import torch
 
 from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.v1.kv_offload.base import ComputeFence
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
     CopyStream,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _TorchEventFence(ComputeFence):
+    """Compute fence backed by a recorded `torch.Event`."""
+
+    event: torch.Event
+
+
+@dataclass(frozen=True, slots=True)
+class _TorchStreamFence(ComputeFence):
+    """Compute fence holding the compute stream for compute-unit copies."""
+
+    stream: torch.Stream
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +47,10 @@ class TorchEngineConfig:
     clear_error: Callable[[], None] | None = None
     # When False, transfers are not timed and elapsed_seconds() returns None.
     enable_timing: bool = True
+    # True when `copy_fn` may execute copy kernels on compute units (e.g. the
+    # CUDA Triton small-page path or ROCm blit kernels without PreferCE), so
+    # deferred post-forward loads stay serialized after the forward pass.
+    may_use_compute_units: bool = False
 
 
 class TorchCopyStream(CopyStream):
@@ -44,8 +63,21 @@ class TorchCopyStream(CopyStream):
         self._start = torch.Event(enable_timing=enable_timing)
         self._end = torch.Event(enable_timing=enable_timing)
 
-    def wait_for_compute(self) -> None:
-        self._stream.wait_stream(torch.accelerator.current_stream())
+    def wait_for_compute(self, fence: ComputeFence | None = None) -> None:
+        if fence is None:
+            self._stream.wait_stream(torch.accelerator.current_stream())
+            return
+        if isinstance(fence, _TorchStreamFence):
+            # Compute-unit copy engines wait for work already queued on the
+            # captured compute stream at submission time (so deferred
+            # post-forward loads do not contend with the step's forward pass).
+            self._stream.wait_stream(fence.stream)
+            return
+        assert isinstance(fence, _TorchEventFence), (
+            f"Torch streams need _TorchEventFence or _TorchStreamFence, "
+            f"got {type(fence).__name__}"
+        )
+        self._stream.wait_event(fence.event)
 
     def make_compute_wait(self) -> None:
         torch.accelerator.current_stream().wait_event(self._end)
@@ -97,6 +129,14 @@ class TorchCopyEngine(CopyEngine):
         self.config = config
         self.device_to_cpu = device_to_cpu
         self.ptr_dtype = config.ptr_dtype
+
+    def record_compute_fence(self) -> ComputeFence:
+        current_stream = torch.accelerator.current_stream()
+        if self.config.may_use_compute_units:
+            return _TorchStreamFence(current_stream)
+        event = torch.Event()
+        event.record(current_stream)
+        return _TorchEventFence(event)
 
     def new_stream(self) -> CopyStream:
         return TorchCopyStream(self)

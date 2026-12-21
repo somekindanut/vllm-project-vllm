@@ -30,6 +30,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
     CanonicalKVCacheTensor,
+    ComputeFence,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadingSpec,
@@ -96,6 +97,9 @@ class OffloadingConnectorWorker:
         # Loads rejected at submit time, reported on the next get_finished().
         self._rejected_loads: set[ReqId] = set()
         self._unsubmitted_store_jobs: list[_StoreJob] = []
+        self._bound_fence: tuple[OffloadingConnectorMetadata, ComputeFence] | None = (
+            None
+        )
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
@@ -254,10 +258,20 @@ class OffloadingConnectorWorker:
         if not self.worker.submit_store(job.job_id, device_ptrs, job.dst_spec):
             self._connector_worker_meta.mark_completed(job.job_id, success=False)
 
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+    def bind_metadata(self, metadata: OffloadingConnectorMetadata) -> None:
+        """Record a compute fence before forward when this step has async loads."""
+        if all(entry.sync for entry in metadata.load_jobs.values()):
+            self._bound_fence = None
+            return
+        assert self.worker is not None
+        self._bound_fence = (metadata, self.worker.record_compute_fence())
+
+    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata) -> None:
         assert self.worker is not None
         if not metadata.offloading_enabled:
             assert not metadata.store_jobs and not metadata.load_jobs
+        bound, self._bound_fence = self._bound_fence, None
+        compute_fence = bound[1] if bound is not None and bound[0] is metadata else None
         for job in self._unsubmitted_store_jobs:
             self._submit_store(job)
         self._unsubmitted_store_jobs.clear()
@@ -274,7 +288,9 @@ class OffloadingConnectorWorker:
                     job_id, entry.src_spec, device_ptrs, expedited=True
                 )
             else:
-                success = self.worker.submit_load(job_id, entry.src_spec, device_ptrs)
+                success = self.worker.submit_load(
+                    job_id, entry.src_spec, device_ptrs, compute_fence=compute_fence
+                )
             if success:
                 continue
             self._load_jobs.pop(job_id, None)
@@ -382,6 +398,7 @@ class OffloadingConnectorWorker:
 
     def shutdown(self) -> None:
         self._unsubmitted_store_jobs.clear()
+        self._bound_fence = None
         self._load_jobs.clear()
         self._load_error_block_ids.clear()
         self._failed_recving.clear()
