@@ -12,7 +12,7 @@ from pydantic import Field, SkipValidation, field_validator, model_validator
 
 from vllm.config import LoadConfig
 from vllm.config.cache import CacheDType
-from vllm.config.kernel import MoEBackend, validate_moe_backend
+from vllm.config.kernel import LinearBackend, MoEBackend, validate_moe_backend
 from vllm.config.model import HfOverrides, ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
@@ -442,10 +442,29 @@ _DRAFT_VLLM_CONFIG_OVERRIDES = (
     # Otherwise the draft inherits the target's --moe-backend, which fails
     # when the draft is unquantized and that backend is not.
     ("moe_backend", "kernel_config", "moe_backend"),
+    # Likewise for linear layers, including a quantized copy of the target
+    # lm_head (draft_lm_head_quantization), which is not in the checkpoint.
+    ("linear_backend", "kernel_config", "linear_backend"),
     # Only when set, so the draft keeps a KV cache layout the target shares.
     ("attention_backend", "attention_config", "backend"),
     ("kv_cache_dtype", "cache_config", "cache_dtype"),
 )
+
+
+def _overlay_draft_overrides(
+    speculative_config: "SpeculativeConfig",
+    vllm_config: "VllmConfig",
+    fields: tuple[str, ...] | None,
+) -> "VllmConfig":
+    """Replace each sub-config whose draft override is set. With fields, only
+    those SpeculativeConfig fields."""
+    for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
+        if fields is not None and src not in fields:
+            continue
+        if (value := getattr(speculative_config, src)) is not None:
+            sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
+            vllm_config = replace(vllm_config, **{config_name: sub_config})
+    return vllm_config
 
 
 @config
@@ -516,6 +535,15 @@ class SpeculativeConfig:
     inherits the target model's `--moe-backend` setting. Useful when the
     drafter and generator require different MoE kernels (e.g. quantized
     generator with unquantized drafter)."""
+    linear_backend: LinearBackend | None = None
+    """Linear backend for the draft model, including its quantized copy of the
+    target lm_head (`draft_lm_head_quantization`), unless
+    `target_lm_head_quantization` makes the target compute its logits on that
+    copy, which then keeps the target's backend. When `None`, the draft model
+    inherits the target model's `--linear-backend` setting. Useful when that
+    backend cannot run a drafter layer, e.g. `--linear-backend b12x` with an
+    "fp8" draft lm_head, whose per-token activation scales b12x's FP8 kernel
+    does not support. `linear_backend_per_quant` overrides still apply."""
     attention_backend: AttentionBackendEnum | None = None
     """Attention backend to use for the draft model. When `None`, the backend is
     automatically selected. Useful when the drafter requires a different attention
@@ -546,8 +574,12 @@ class SpeculativeConfig:
     Spark DSpark drafter's own heads on ROCm and the single_forward and
     double_forward draft heads. Takes an lm_head spec, or "fp8" for
     `fp8_per_channel` and "nvfp4" for `nvfp4_weight_only`;
-    `quantization_config.draft_lm_head` sets it. The target verifies with its
-    own head, so only the acceptance length can change."""
+    `quantization_config.draft_lm_head` sets it. The copy and heads the drafter
+    builds select their kernel under the drafter's `linear_backend`; the
+    single_forward and double_forward heads are built with the target and use
+    its backend, and so does the copy when `target_lm_head_quantization` makes
+    the target compute its logits on it. Without that option the target
+    verifies with its own head, so only the acceptance length can change."""
     target_lm_head_quantization: Literal["fp8"] | None = None
     """Compute the target's logits on the quantized lm_head copy that
     `draft_lm_head_quantization`, which must be "fp8", gives the drafter,
@@ -779,6 +811,7 @@ class SpeculativeConfig:
             "tensor_parallel_size",
             "quantization",
             "moe_backend",
+            "linear_backend",
             "attention_backend",
             "kv_cache_dtype",
             "max_model_len",
@@ -2028,10 +2061,22 @@ class SpeculativeConfig:
         applied separately, including the draft-specific redundant-expert count
         from eplb_config.
         """
-        for src, config_name, dst in _DRAFT_VLLM_CONFIG_OVERRIDES:
-            if (value := getattr(self, src)) is not None:
-                sub_config = replace(getattr(vllm_config, config_name), **{dst: value})
-                vllm_config = replace(vllm_config, **{config_name: sub_config})
+        vllm_config = _overlay_draft_overrides(self, vllm_config, None)
+        return self.apply_draft_eplb_overrides(vllm_config)
+
+    def apply_draft_linear_and_eplb_overrides(
+        self, vllm_config: VllmConfig
+    ) -> VllmConfig:
+        """Like apply_draft_overrides, but only linear_backend plus draft EPLB
+        settings.
+
+        For DFlash, which resolves its own attention backend and KV cache
+        dtype, and Gemma4, which keeps the target's. moe_backend keeps its
+        existing behavior there: it was never applied to these drafters, and
+        rebuilding the config with it can fail validation against the target's
+        resolved all-to-all backend.
+        """
+        vllm_config = _overlay_draft_overrides(self, vllm_config, ("linear_backend",))
         return self.apply_draft_eplb_overrides(vllm_config)
 
     @field_validator("moe_backend")
@@ -2039,6 +2084,13 @@ class SpeculativeConfig:
     def _validate_moe_backend(cls, value: str | None) -> str | None:
         if value is not None:
             validate_moe_backend(value)
+        return value
+
+    @field_validator("linear_backend", mode="before")
+    @classmethod
+    def _normalize_linear_backend(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.lower().replace("-", "_")
         return value
 
     @field_validator("method")
