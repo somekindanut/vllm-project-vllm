@@ -424,6 +424,7 @@ def _bind_markov(model, vllm_config) -> None:
                 vllm_config.scheduler_config.max_num_seqs,
                 VOCAB_SHARD,
                 expert_parallel=par.enable_expert_parallel,
+                batch_sharded=par.enable_batch_sharded_sampling,
             )
             chain.warm_up()
             if not chain.chain_programs:

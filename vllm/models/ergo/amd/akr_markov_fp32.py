@@ -13,16 +13,19 @@ amd-kernels `Rank8Comm` block, mapped on every peer) and polls its own mailbox
 for the other ranks' words; the maximum word is the step's token on every rank.
 After the last step the shards are all-gathered once into the replicated
 draft-logits cache, so every verify sampler reads it unchanged. Under
-batch-sharded sampling an all-to-all instead gives each rank the full rows of
-the requests it verifies, for its rows of the batch-sharded cache. Up to
-CHAIN_ROWS requests take all the steps in one launch (`_chain_kernel`), in place
-of a round and a combine kernel per step.
+batch-sharded sampling the shards live in another Rank8Comm block, and each
+rank instead loads every rank's columns of the requests it verifies into its
+rows of the batch-sharded cache (`_pull_kernel`). Up to CHAIN_ROWS requests
+take all the steps in one launch (`_chain_kernel`), in place of a round and a
+combine kernel per step; their rows reach the verifiers by an all-to-all.
 
 A combine that waits too long for a peer rank sets a health word; the model
 state checks it every step (asynchronous copy) and raises (fail-stop).
 """
 
+import math
 import os
+from types import SimpleNamespace
 
 import torch
 
@@ -45,6 +48,10 @@ POLL_LIMIT = tl.constexpr(1 << 26)
 TAG_MOD = tl.constexpr((1 << 14) - 1)
 CHAIN_BV = 128  # vocabulary columns of a chain program
 CHAIN_ROWS = tl.constexpr(2)  # most rows (requests) a chain launch takes
+PULL_PROGRAMS = 16  # programs of a pull per source rank
+PULL_BLOCK = 4096
+# a peer maps a shard block in 2 MiB granules, so the block is a whole number of them
+SHARD_GRANULE = 2 << 20
 
 
 @triton.jit
@@ -349,6 +356,44 @@ def _cache_copy_kernel(
     tl.store(cache_ptr + row * cache_stride_0 + s * cache_stride_1 + blk, x, mask=mask)
 
 
+@triton.jit(do_not_specialize=["num_reqs"])
+def _pull_kernel(
+    shards_ptr,
+    cache_ptr,
+    cache_stride_0,
+    cache_stride_1,
+    row_mapping_ptr,
+    idx_map_ptr,
+    idx_stride,
+    num_reqs,
+    rank,
+    NSPEC: tl.constexpr,
+    WORLD: tl.constexpr,
+    SHARD: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Rank s's columns of the batch positions this rank verifies (rank,
+    rank + WORLD, ...: `shard_owner`), from s's shard [rows, NSPEC, SHARD]
+    into this rank's cache rows."""
+    s = (rank + tl.program_id(1)) % WORLD
+    src = tl.load(shards_ptr + s).to(tl.pointer_type(tl.float32))
+    blk = tl.arange(0, BLOCK_SIZE)
+    for t in range(
+        tl.program_id(0), tl.cdiv(num_reqs, WORLD) * NSPEC, tl.num_programs(0)
+    ):
+        i = t % NSPEC
+        p = t // NSPEC * WORLD + rank
+        if p < num_reqs:
+            req = tl.load(idx_map_ptr + p * idx_stride + i).to(tl.int64)
+            row = draft_logits_row(req, row_mapping_ptr)
+            if row >= 0:
+                x = src + (p.to(tl.int64) * NSPEC + i) * SHARD
+                y = cache_ptr + row * cache_stride_0 + i * cache_stride_1 + s * SHARD
+                for b in tl.static_range(0, SHARD, BLOCK_SIZE):
+                    # 16-byte loads: a shard's base is aligned
+                    tl.store(y + b + blk, tl.load(tl.multiple_of(x + b + blk, 16)))
+
+
 class Fp32ShardedMarkov:
     """The Markov steps of a DSpark speculator with an FP32 draft-logits cache,
     on this rank's vocabulary shard (TP8)."""
@@ -364,6 +409,7 @@ class Fp32ShardedMarkov:
         max_rows: int,
         vocab_shard: int,
         expert_parallel: bool = False,
+        batch_sharded: bool = False,
     ) -> None:
         from amd_kernels.common.rank8_comm import Rank8Comm
 
@@ -384,13 +430,21 @@ class Fp32ShardedMarkov:
         # this rank's rows of the replicated markov_w2 (a view: no copy)
         self.w2_shard = w2[self.vocab_start : self.vocab_start + vocab_shard]
         self.rank_dim = self.w1.shape[1]
-        self.cache_local = torch.empty(
-            self.max_rows,
-            self.nspec,
-            vocab_shard,
-            dtype=torch.float32,
-            device=device,
-        )
+        shape = (max_rows, num_steps, vocab_shard)
+        self.shards = None
+        if batch_sharded:
+            # The verifiers load a batch-sharded cache's rows from the shards
+            # (`_pull_kernel`). In uncached memory, a kernel's stores have
+            # reached memory when it ends.
+            nbytes = -(-4 * math.prod(shape) // SHARD_GRANULE) * SHARD_GRANULE
+            shard = Rank8Comm(self.rank, tp.cpu_group, device, nbytes, 1)
+            self.shards = torch.tensor(shard.bases, dtype=torch.int64, device=device)
+            cai = dict(shape=shape, typestr="<f4", data=(shard.block, False), version=3)
+            self.cache_local = torch.as_tensor(
+                SimpleNamespace(__cuda_array_interface__=cai), device=device
+            )
+        else:
+            self.cache_local = torch.empty(shape, dtype=torch.float32, device=device)
         self.num_blocks = triton.cdiv(vocab_shard, BLOCK)
         self.pv = torch.empty(
             self.max_rows, self.num_blocks, dtype=torch.float32, device=device
@@ -644,6 +698,29 @@ class Fp32ShardedMarkov:
         # The draft distribution the verify sampler reads: every rank's biased
         # logits, in the replicated cache, or of the requests this rank verifies
         # in the batch-sharded one.
+        if row_mapping is not None and self.shards is not None and not chain:
+            # Every rank's last round kernel ended before its last combine put
+            # the words this one waited for; a chain launch does not order its
+            # stores before its words. The next call's rounds must follow a
+            # collective, which orders them after every rank's pull.
+            launch(
+                _pull_kernel,
+                (PULL_PROGRAMS, self.world),
+                self.shards,
+                cache_values,
+                cache_values.stride(0),
+                cache_values.stride(1),
+                row_mapping,
+                idx_map,
+                idx_map.stride(0),
+                num_reqs,
+                self.rank,
+                NSPEC=n_spec,
+                WORLD=self.world,
+                SHARD=self.vocab_local,
+                BLOCK_SIZE=PULL_BLOCK,
+            )
+            return
         local = cache[:num_reqs]
         if row_mapping is None:
             reqs = idx_map

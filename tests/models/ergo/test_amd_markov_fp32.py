@@ -248,7 +248,9 @@ def fp32_sharded_markov_writes_the_batch_sharded_cache(
         for name in ("sample_idx_mapping", "sample_pos", "temperature", "seeds"):
             setattr(sharded, name, getattr(replicated, name))
         sharded.input_buffers = replicated.input_buffers
-        chain = Fp32ShardedMarkov(model, NSPEC, SHARDED_MAX_ROWS, VOCAB // WORLD)
+        chain = Fp32ShardedMarkov(
+            model, NSPEC, SHARDED_MAX_ROWS, VOCAB // WORLD, batch_sharded=True
+        )
         chain.warm_up()
         model.sample_sequential = chain
         cache = sharded.draft_logits
