@@ -176,7 +176,12 @@ class PosixFSWorker(ThreadPoolFSWorker):
     """ThreadPoolFSWorker that reads with POSIX calls and drops the data."""
 
     def __init__(self):
-        super().__init__(file_mapper=MagicMock(), blocks_per_file=2, max_io_threads=1)
+        super().__init__(
+            file_mapper=MagicMock(),
+            blocks_per_file=2,
+            kv_caches=MagicMock(),
+            max_io_threads=1,
+        )
         self.before_read: Callable[[], None] = lambda: None
 
     def write_block(self, file_path: str, ops: list[FileOp]) -> None:
