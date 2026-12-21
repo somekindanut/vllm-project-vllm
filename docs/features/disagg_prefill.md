@@ -44,6 +44,12 @@ For NixlConnector, you may also specify one or multiple NIXL_Backend. Such as:
   --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"block_size": 64, "cpu_bytes_to_use": 1000000000}}'
   ```
 
+  Optional `kv_connector_extra_config` keys for the CPU tier:
+
+  - `eviction_policy`: CPU tier eviction policy, `"lru"` (default) or `"arc"`.
+  - `touch_keepalive_s`: (LRU only) keep-alive grace period in seconds. When a request hits blocks that are already resident in the CPU tier, those blocks are protected from eviction for this long. This prevents an idle but recently-hit prefix from being evicted only because other concurrent requests re-rank their own histories above it. `0` or unset (default) keeps the plain LRU behavior.
+  - `touch_keepalive_max_fraction`: (LRU only) upper bound on the fraction of the CPU tier that may be keep-alive-protected at any time (default `0.25`). When the bound would be exceeded, the oldest protections are released first. Eviction never stalls: if no unprotected victim is available, blocks are still evicted in plain LRU order.
+
 - **FlexKVConnectorV1**: refer to [examples/disaggregated/flexkv_connector/prefix_caching_flexkv.py](../../examples/disaggregated/flexkv_connector/prefix_caching_flexkv.py) for the example usage of FlexKVConnectorV1. FlexKV is a distributed KV Store and multi-level cache management system for ultra-large-scale LLM inference.
 
   ```bash

@@ -40,6 +40,8 @@ class CPUOffloadingManager(OffloadingManager):
         enable_events: bool = False,
         store_threshold: int = 1,
         max_tracker_size: int = 64_000,
+        touch_keepalive_s: float | None = None,
+        touch_keepalive_max_fraction: float = 0.25,
     ):
         self.medium: str = CPULoadStoreSpec.medium()
         self._num_blocks: int = num_blocks
@@ -52,7 +54,19 @@ class CPUOffloadingManager(OffloadingManager):
                 f"Unknown cache policy: {cache_policy!r}. "
                 f"Supported: {list(_CACHE_POLICIES)}"
             )
-        self._policy: CachePolicy = policy_cls(cache_capacity=num_blocks)
+        if touch_keepalive_s and cache_policy != "lru":
+            raise ValueError(
+                "touch_keepalive_s is only supported with the 'lru' "
+                f"eviction policy, got {cache_policy!r}"
+            )
+        if cache_policy == "lru":
+            self._policy: CachePolicy = LRUCachePolicy(
+                cache_capacity=num_blocks,
+                touch_keepalive_s=touch_keepalive_s,
+                touch_keepalive_max_fraction=touch_keepalive_max_fraction,
+            )
+        else:
+            self._policy = policy_cls(cache_capacity=num_blocks)
         self.store_threshold: int = store_threshold
         self.max_tracker_size: int = max_tracker_size
 
@@ -60,6 +74,14 @@ class CPUOffloadingManager(OffloadingManager):
         self.counts: OrderedDict[OffloadKey, int] | None = (
             OrderedDict() if store_threshold >= 2 else None
         )
+
+    @property
+    def num_pinned_blocks(self) -> int:
+        """Number of blocks currently protected by a touch keep-alive pin.
+
+        Only meaningful for the LRU policy; other policies report 0.
+        """
+        return getattr(self._policy, "num_pinned", 0)
 
     # --- block pool ---
 

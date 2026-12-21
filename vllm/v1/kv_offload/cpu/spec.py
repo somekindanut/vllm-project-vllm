@@ -72,12 +72,27 @@ class CPUOffloadingSpec(OffloadingSpec):
             # Maximum entries in the internal tracker's LRU table.
             max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
 
+            # Touch keep-alive (LRU only): a CPU-tier block that is already
+            # resident when a request's hit is recorded is protected from
+            # eviction for this many seconds. 0 / unset disables the feature.
+            touch_keepalive_s_raw = self.extra_config.get("touch_keepalive_s", 0.0)
+            touch_keepalive_s = (
+                float(touch_keepalive_s_raw) if touch_keepalive_s_raw else None
+            )
+            # Upper bound on the fraction of the tier that may be pinned at
+            # once; oldest pins are released first when the cap is exceeded.
+            touch_keepalive_max_fraction = float(
+                self.extra_config.get("touch_keepalive_max_fraction", 0.25)
+            )
+
             self._manager = CPUOffloadingManager(
                 num_blocks=self.num_blocks,
                 cache_policy=self.eviction_policy,  # type: ignore[arg-type]
                 enable_events=enable_events,
                 store_threshold=store_threshold,
                 max_tracker_size=max_tracker_size,
+                touch_keepalive_s=touch_keepalive_s,
+                touch_keepalive_max_fraction=touch_keepalive_max_fraction,
             )
         return self._manager
 
