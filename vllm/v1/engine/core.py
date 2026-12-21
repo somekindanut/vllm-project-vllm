@@ -1780,7 +1780,10 @@ class EngineCoreProc(EngineCore):
                     "[shutdown] EngineCore: trigger received signal=%s",
                     signal_name,
                 )
-                if signum == signal.SIGTERM:
+                if (
+                    signum == signal.SIGTERM
+                    and vllm_config.watchdog_config.enable_last_words
+                ):
                     get_watch_dog().handle_failure(signal_name)
                 # Record the request first so it survives the construction window.
                 shutdown_requested = True
@@ -1820,7 +1823,10 @@ class EngineCoreProc(EngineCore):
             # later signal can still wake an idle busy loop.
             signal_callback = SignalCallback(wakeup_engine)
 
-            start_watch_dog(f"engine_{dp_rank}", vllm_config.watchdog_config, logger)
+            if vllm_config.watchdog_config.dump_dir:
+                start_watch_dog(
+                    f"engine_{dp_rank}", vllm_config.watchdog_config, logger
+                )
             engine_core.run_busy_loop()
 
         except SystemExit as e:

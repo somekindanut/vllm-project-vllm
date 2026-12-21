@@ -28,3 +28,6 @@ class WatchdogConfig:
     dump_dir: str = ""
     """Directory to save stack dump files. Empty string disables the watchdog
     feature."""
+
+    enable_last_words: bool = False
+    """Whether to emit a last-words message for the stuck process."""
