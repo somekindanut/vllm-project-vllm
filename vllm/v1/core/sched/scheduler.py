@@ -407,6 +407,7 @@ class Scheduler(SchedulerInterface):
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
+            prefix_caching_mode=self.cache_config.prefix_caching_mode,
         )
         # Slots the first decode step adds past a request's full sequence.
         self._decode_step_tokens = (
@@ -417,6 +418,11 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+            transfer = vllm_config.kv_transfer_config
+            if transfer is not None and transfer.kv_role == "kv_consumer":
+                self.kv_cache_manager.can_load_recurrent_state = (
+                    self.connector.supports_divergent_local_hybrid_hits
+                )
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )
@@ -1273,6 +1279,7 @@ class Scheduler(SchedulerInterface):
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
+                loaded_groups: tuple[int, ...] = ()
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
 
@@ -1347,37 +1354,36 @@ class Scheduler(SchedulerInterface):
                             ext_tokens -= ext_tokens % self.block_size
                             load_kv_async = load_kv_async and ext_tokens > 0
 
-                        if partial_tail and ext_tokens > partial_tail:
-                            # Remote strictly exceeds the full local hit: drop the
-                            # sub-block tail so no CoW is needed, and let the load
-                            # cover it. Trim the partial block out of the local
-                            # computed blocks so it is not adopted from the cache.
+                        if (
+                            self.aux_output_connector is not None
+                            and ext_tokens > partial_tail
+                        ):
+                            ext_tokens = self.aux_output_connector.cap_external_hit(
+                                request, block_aligned_local, ext_tokens
+                            )
+
+                        if ext_tokens > partial_tail:
+                            loaded_groups = (
+                                self.connector.get_loaded_kv_cache_group_ids_for_prefix(
+                                    request, block_aligned_local + ext_tokens
+                                )
+                            )
+                            # A token count alone cannot restore a hybrid prefix.
+                            # Replay-only groups are not part of the cached prefix.
+                            required = self.kv_cache_config.prefix_cacheable_group_ids
+                            if all(gid in loaded_groups for gid in required):
+                                num_external_computed_tokens = ext_tokens
+
+                        if not num_external_computed_tokens:
+                            load_kv_async = False
+                        elif partial_tail:
+                            # Only an accepted load can replace a local CoW tail.
                             new_computed_blocks = (
                                 self.kv_cache_manager.truncate_computed_blocks(
                                     new_computed_blocks, block_aligned_local
                                 )
                             )
                             num_new_local_computed_tokens = block_aligned_local
-                            num_external_computed_tokens = ext_tokens
-                        elif partial_tail:
-                            # Remote does not exceed the full local hit: keep the
-                            # local sub-block tail and load nothing external.
-                            num_external_computed_tokens = 0
-                            # Nothing to load remotely -> not an async-load step;
-                            # clearing avoids the `load_kv_async` assert below.
-                            load_kv_async = False
-                        else:
-                            num_external_computed_tokens = ext_tokens
-
-                        if self.aux_output_connector is not None:
-                            num_external_computed_tokens = (
-                                self.aux_output_connector.cap_external_hit(
-                                    request,
-                                    num_new_local_computed_tokens,
-                                    num_external_computed_tokens,
-                                )
-                            )
-                            load_kv_async &= num_external_computed_tokens > 0
 
                         if hit_diverged and num_external_computed_tokens == 0:
                             # No external tokens back the deeper local hit, so its
@@ -1406,10 +1412,8 @@ class Scheduler(SchedulerInterface):
                     # replayed window would be recomputed in full and save
                     # nothing.
                     window_loaded = bool(
-                        num_external_computed_tokens
-                    ) and self._load_restores_replay_window(
-                        request, num_computed_tokens
-                    )
+                        num_external_computed_tokens and self.prefix_replay_group_ids
+                    ) and set(self.prefix_replay_group_ids).issubset(loaded_groups)
                     if (
                         not window_loaded
                         and 0 < num_computed_tokens <= self.prefix_replay_tokens
@@ -1676,13 +1680,7 @@ class Scheduler(SchedulerInterface):
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids_for_prefix(
-                            request, num_computed_tokens
-                        )
-                        if load_kv_async and self.connector is not None
-                        else ()
-                    ),
+                    skip_zeroing_group_ids=loaded_groups if load_kv_async else (),
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl
                     or load_kv_async,
@@ -2102,11 +2100,11 @@ class Scheduler(SchedulerInterface):
         )
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
+        request.status = RequestStatus.PREEMPTED
         self._free_request_blocks(request)
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
-        request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
@@ -3693,6 +3691,9 @@ class Scheduler(SchedulerInterface):
         for request in valid_requests:
             delay_free_blocks = False
             if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                # The async load never reached the step that confirms its KV.
+                # Its scheduled length cannot be used for final checkpointing.
+                request.num_computed_tokens = 0
                 # A deferred load never started, so it will not report done.
                 delay_free_blocks = (
                     self.deferred_loads.pop(request.request_id, None) is None
@@ -4085,9 +4086,7 @@ class Scheduler(SchedulerInterface):
         # the connector, on the processed-token basis (see `allocate_slots`).
         self.kv_cache_manager.remove_skipped_blocks(
             request_id=request.request_id,
-            processed_computed_tokens=max(
-                0, request.num_computed_tokens - request.num_in_flight_tokens
-            ),
+            processed_computed_tokens=request.num_processed_tokens,
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
@@ -4319,20 +4318,25 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._kv_transfer_req_ids.discard(req_id)
-            req = self.requests[req_id]
+            req = self.requests.get(req_id)
+            if req is None:
+                continue
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                self._kv_transfer_req_ids.discard(req_id)
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
-            else:
-                assert RequestStatus.is_finished(req.status)
-                self._aborted_kv_loads.discard(req_id)
-                self._free_blocks(self.requests[req_id])
+            elif req_id in self._aborted_kv_loads:
+                self._aborted_kv_loads.remove(req_id)
+                self._free_blocks(req)
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            req = self.requests.get(req_id)
+            if (
+                req is not None
+                and req.is_finished()
+                and req_id not in self._aborted_kv_loads
+            ):
+                self._free_blocks(req)
 
     def _update_requests_with_invalid_blocks(
         self,
@@ -4481,6 +4485,9 @@ class Scheduler(SchedulerInterface):
 
         self.kv_cache_manager.evict_blocks_by_group(blocks_to_evict)
         failed_async = self._handle_failed_recving(async_affected)
+        # Neither failing nor preempting may republish a failed forward on free.
+        for req_id in affected:
+            self.requests[req_id].num_computed_tokens = 0
 
         if not self.recompute_kv_load_failures:
             to_fail = affected | preempted_early | failed_async

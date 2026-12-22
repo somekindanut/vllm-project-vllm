@@ -1555,6 +1555,39 @@ class VllmConfig:
             "expandable_segments is automatically disabled)."
         )
 
+    def _verify_prefix_caching_mode(self) -> None:
+        """Resolve connector and parallelism support before the layout is known."""
+        mode = self.cache_config.prefix_caching_mode
+        if mode == "block" or not self.cache_config.enable_prefix_caching:
+            return
+        unsupported = None
+        transfer = self.kv_transfer_config
+        if self.parallel_config.prefill_context_parallel_size > 1:
+            unsupported = "prefill context parallelism"
+        elif transfer is not None and transfer.kv_connector:
+            from vllm.distributed.kv_transfer.kv_connector.factory import (
+                KVConnectorFactory,
+            )
+
+            if (
+                self.speculative_config is None
+                and self.parallel_config.decode_context_parallel_size == 1
+                and KVConnectorFactory.supports_hma_config(transfer)
+            ):
+                return
+            unsupported = f"KV connectors ({transfer.kv_connector})"
+        if unsupported is not None:
+            if mode == "auto":
+                logger.info_once("Using block prefix caching for %s.", unsupported)
+                self.cache_config.prefix_caching_mode = "block"
+                return
+            raise ValueError(
+                f"--prefix-caching-mode snapshot does not support {unsupported}; "
+                "use --prefix-caching-mode block. Supported setups: "
+                "https://docs.vllm.ai/en/latest/features/automatic_prefix_caching/"
+                "#supported-setups"
+            )
+
     def _verify_sampling_replay_config(self) -> None:
         model_config = self.model_config
         if model_config is None or not model_config.return_sampling_mask:
@@ -2703,6 +2736,7 @@ class VllmConfig:
             self.compilation_config.debug_dump_path = env_path
 
         self._verify_kv_transfer_compat()
+        self._verify_prefix_caching_mode()
         if self.use_cumem_cudagraph_pool:
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")

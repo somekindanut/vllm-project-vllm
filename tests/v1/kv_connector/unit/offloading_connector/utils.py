@@ -23,6 +23,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.cache import PrefixCachingMode
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
@@ -337,6 +338,7 @@ class RequestRunner:
         retention_interval: int | None = None,
         speculative_config: Any | None = None,
         enable_prefix_caching: bool = True,
+        prefix_caching_mode: PrefixCachingMode = "auto",
     ):
         assert blocks_per_chunk == 1 or all(
             group.block_size == block_size for group in kv_cache_groups or ()
@@ -358,6 +360,7 @@ class RequestRunner:
         vllm_config.parallel_config.world_size = worker_count
         vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
         vllm_config.cache_config.enable_prefix_caching = enable_prefix_caching
+        vllm_config.cache_config.prefix_caching_mode = prefix_caching_mode
         if speculative_config is not None:
             vllm_config.speculative_config = speculative_config
 
@@ -385,6 +388,7 @@ class RequestRunner:
             kv_role="kv_both",
             kv_connector_extra_config=extra_config,
         )
+        vllm_config._verify_prefix_caching_mode()
         vllm_config.num_hash_lookahead_tokens = (
             vllm_config._resolve_num_hash_lookahead_tokens()
         )
@@ -859,8 +863,10 @@ def request_runner():
         retention_interval=None,
         speculative_config=None,
         enable_prefix_caching=True,
+        prefix_caching_mode="auto",
     ):
         runner = RequestRunner(
+            prefix_caching_mode=prefix_caching_mode,
             block_size=block_size,
             num_gpu_blocks=num_gpu_blocks,
             blocks_per_chunk=blocks_per_chunk,
