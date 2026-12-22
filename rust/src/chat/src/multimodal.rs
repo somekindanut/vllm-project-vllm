@@ -798,6 +798,7 @@ impl MultimodalModelInfo {
                 spec: image.spec.clone(),
                 context: context.clone(),
                 processor: Arc::clone(&image.processor),
+                preprocessor_config: image.config.clone(),
             })))
         });
 
@@ -2734,6 +2735,57 @@ mod tests {
         assert!(error.kind().is_invalid_request(), "{error:?}");
     }
 
+    /// Nemotron images over a shared budget are planned on the grids full
+    /// preprocessing shrinks them to, round by round.
+    #[tokio::test]
+    async fn nemotron_plan_shares_a_binding_budget_like_preprocessing() {
+        let info = nemotron_omni_info();
+        let image = |width, height| MediaContentPart::ImageData {
+            data: solid_png(width, height),
+            mime_type: Some("image/png".to_owned()),
+            uuid: None,
+            detail: None,
+        };
+        let parts = || vec![png_640x480(), image(2048, 1024), image(112, 56)];
+        let mut prompt = vec![11; 100];
+        prompt.extend([1018; 3]);
+        let prepare = |max_model_len| {
+            let mut tokens = prompt.clone();
+            let info = &info;
+            async move {
+                let features = info
+                    .prepare_multimodal(
+                        parts(),
+                        &mut tokens,
+                        ModelDtype::Float32,
+                        max_model_len,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let ranges: Vec<_> =
+                    features.into_iter().map(|feature| feature.mm_position).collect();
+                (tokens, ranges)
+            }
+        };
+        // 1500 tokens beside the text, short of the 2634 the images take alone.
+        let max_model_len = Some(100 + 1500);
+        let full = prepare(max_model_len).await;
+        assert_ne!(
+            full.0.len(),
+            prepare(None).await.0.len(),
+            "the budget must bind"
+        );
+
+        let mut tokens = prompt.clone();
+        let planned = info
+            .prepare_pre_expanded_raw_images(parts(), &mut tokens, max_model_len)
+            .await
+            .unwrap();
+        let ranges: Vec<_> = planned.into_iter().map(|item| item.placeholder).collect();
+        assert_eq!((tokens, ranges), full);
+    }
+
     /// One flat preprocessing batch is split into per-image engine items,
     /// preserving each image's patch count and identifier.
     #[tokio::test]
@@ -4200,8 +4252,10 @@ mod tests {
     ///   `ImageDetail::{Low, High, Auto}`;
     /// - every planned image spec expands a large image identically for every
     ///   `ImageDetail`, since the worker never receives it;
-    /// - every image spec without a planner (plus `llava` with the Pixtral
-    ///   tower) is rejected with the one unsupported error;
+    /// - `llava` with the Pixtral tower is planned as well, by the spec's
+    ///   planner, which tells the towers apart;
+    /// - every image spec without a planner is rejected with the one
+    ///   unsupported error;
     /// - audio-only specs have no image support;
     /// - adding a new spec to `llm-multimodal` or `vllm-chat` fails this test
     ///   until it is explicitly verified and classified, and every registered
@@ -4216,6 +4270,37 @@ mod tests {
         let rotated_jpeg = jpeg_with_exif_orientation(96, 32, 6);
         let large_png = solid_png(2048, 1024);
 
+        let nemotron_vl_tiled_info = test_info(
+            "NemotronH_Nano_Omni_Reasoning_V3",
+            serde_json::json!({
+                "model_type": "NemotronH_Nano_Omni_Reasoning_V3",
+                "patch_size": 16,
+                "downsample_ratio": 0.5,
+                "force_image_size": 512,
+                "norm_mean": [0.48145466, 0.4578275, 0.40821073],
+                "norm_std": [0.26862954, 0.26130258, 0.27577711],
+            }),
+            TestTokenizer::new()
+                .with_regular_token("<image>", 1018)
+                .with_regular_token("<img>", 1019)
+                .with_regular_token("</img>", 1020),
+        );
+        let llava_pixtral_info = test_info(
+            "llava",
+            serde_json::json!({
+                "model_type": "llava",
+                "image_token_index": 1010,
+                "vision_config": {
+                    "model_type": "pixtral",
+                    "patch_size": 16,
+                    "image_size": 1024
+                }
+            }),
+            TestTokenizer::new()
+                .with_regular_token("[IMG]", 1010)
+                .with_regular_token("[IMG_BREAK]", 1012)
+                .with_regular_token("[IMG_END]", 1013),
+        );
         let max_model_len = Some(8192);
         let planned_models: Vec<(&'static str, MultimodalModelInfo)> = vec![
             ("deepseek_v41", deepseek_v41_info()),
@@ -4277,6 +4362,7 @@ mod tests {
                 ),
             ),
             ("kimi_k3", kimi_k3_info()),
+            ("llama4", llama4_info()),
             (
                 "llava",
                 test_info(
@@ -4316,6 +4402,8 @@ mod tests {
                 ),
             ),
             ("muse_spark", muse_spark_info()),
+            ("nemotron_vl", nemotron_omni_info()),
+            ("nemotron_vl_tiled", nemotron_vl_tiled_info),
             (
                 "phi3_v",
                 test_info(
@@ -4354,39 +4442,9 @@ mod tests {
                     qwen3_vl_tokenizer(),
                 ),
             ),
+            ("step3_vl", step5_vl_info()),
         ];
 
-        let nemotron_vl_tiled_info = test_info(
-            "NemotronH_Nano_Omni_Reasoning_V3",
-            serde_json::json!({
-                "model_type": "NemotronH_Nano_Omni_Reasoning_V3",
-                "patch_size": 16,
-                "downsample_ratio": 0.5,
-                "force_image_size": 512,
-                "norm_mean": [0.48145466, 0.4578275, 0.40821073],
-                "norm_std": [0.26862954, 0.26130258, 0.27577711],
-            }),
-            TestTokenizer::new()
-                .with_regular_token("<image>", 1018)
-                .with_regular_token("<img>", 1019)
-                .with_regular_token("</img>", 1020),
-        );
-        let llava_pixtral_info = test_info(
-            "llava",
-            serde_json::json!({
-                "model_type": "llava",
-                "image_token_index": 1010,
-                "vision_config": {
-                    "model_type": "pixtral",
-                    "patch_size": 16,
-                    "image_size": 1024
-                }
-            }),
-            TestTokenizer::new()
-                .with_regular_token("[IMG]", 1010)
-                .with_regular_token("[IMG_BREAK]", 1012)
-                .with_regular_token("[IMG_END]", 1013),
-        );
         let single_pad_info = |model_type: &str, pad: &str| {
             test_info(
                 model_type,
@@ -4409,7 +4467,6 @@ mod tests {
                         .with_regular_token("<|img_thumbnail|>", 1103),
                 ),
             ),
-            ("llama4", llama4_info()),
             (
                 "mistral3",
                 test_info(
@@ -4425,8 +4482,6 @@ mod tests {
                         .with_regular_token("[IMG_END]", 1013),
                 ),
             ),
-            ("nemotron_vl", nemotron_omni_info()),
-            ("nemotron_vl_tiled", nemotron_vl_tiled_info),
             (
                 "qwen2_5_omni",
                 test_info(
@@ -4442,7 +4497,6 @@ mod tests {
                     qwen3_vl_tokenizer().with_regular_token("<|AUDIO|>", 151_646),
                 ),
             ),
-            ("step3_vl", step5_vl_info()),
         ];
         let audio_only_specs: &[&'static str] = &["nemotron_transcribe", "qwen3_asr"];
 
@@ -4492,7 +4546,9 @@ mod tests {
             },
         ];
 
-        for (expected_spec, info) in &planned_models {
+        // Checkpoints of a planned spec that its planner lays out another way.
+        let tower_variants = [("llava", llava_pixtral_info)];
+        for (expected_spec, info) in planned_models.iter().chain(&tower_variants) {
             let image = info
                 .image
                 .as_ref()
@@ -4630,10 +4686,7 @@ mod tests {
             uuid: None,
             max_long_side_pixel: None,
         }];
-        for (expected_spec, info) in unplanned_models
-            .into_iter()
-            .chain(std::iter::once(("llava", llava_pixtral_info)))
-        {
+        for (expected_spec, info) in unplanned_models {
             let image = info
                 .image
                 .as_ref()

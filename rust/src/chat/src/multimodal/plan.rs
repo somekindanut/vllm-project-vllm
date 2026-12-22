@@ -12,7 +12,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use llm_multimodal::registry::ModelRegistryError;
-use llm_multimodal::{PreprocessedEncoderInputs, PromptReplacement, VisionPreProcessor};
+use llm_multimodal::{
+    ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement,
+    VisionPreProcessor,
+};
 
 use super::{MultimodalModelContext, ResolvedMultimodalSpec};
 use crate::error::{Error, Result};
@@ -48,6 +51,45 @@ pub(crate) struct PlannerParts {
     pub(super) spec: ResolvedMultimodalSpec,
     pub(super) context: MultimodalModelContext,
     pub(super) processor: Arc<dyn VisionPreProcessor>,
+    /// The image preprocessor config the processor was built from.
+    pub(super) preprocessor_config: PreProcessorConfig,
+}
+
+impl PlannerParts {
+    /// Plan images through the spec's replacements, handing them a batch
+    /// with `layout` and no tensor: the one place a planner meets the
+    /// `llm-multimodal` replacement contract, which reads a preprocessed
+    /// batch.
+    ///
+    /// A spec whose replacements read a field `layout` lacks cannot be
+    /// planned this way and gets [`unsupported`].
+    pub(crate) fn plan_layout(&self, layout: BatchLayout) -> Result<Vec<ItemPlan>> {
+        let batch = PreprocessedEncoderInputs {
+            encoder_input: ndarray::ArrayD::<f32>::zeros(vec![0]).into(),
+            feature_token_counts: layout.feature_token_counts,
+            item_sizes: layout.item_sizes,
+            model_specific: layout.model_specific,
+        };
+        match self.spec.prompt_replacements_for(&self.context, &batch) {
+            Ok(replacements) => {
+                Ok(replacements.into_iter().map(|replacement| ItemPlan { replacement }).collect())
+            }
+            // A checkpoint whose replacements read a field only preprocessing
+            // produces.
+            Err(Error::MultimodalSpec(ModelRegistryError::InvalidPreprocessedField { .. })) => {
+                Err(unsupported())
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// What a spec's replacements read of a preprocessed batch besides its
+/// tensors, one entry per image as the model's processor writes it.
+pub(crate) struct BatchLayout {
+    pub feature_token_counts: Vec<usize>,
+    pub item_sizes: Vec<(u32, u32)>,
+    pub model_specific: HashMap<String, ModelSpecificValue>,
 }
 
 /// Builds a model's [`ImagePlanner`] when the model loads.
@@ -76,7 +118,7 @@ pub(super) fn unsupported() -> Error {
 }
 
 /// Plans with the vision processor's token count for each image size and the
-/// spec's replacements over a batch that carries no tensor.
+/// spec's replacements ([`PlannerParts::plan_layout`]).
 ///
 /// Register it only for a spec whose replacements read nothing of a
 /// preprocessed batch but `feature_token_counts` and `item_sizes`, and whose
@@ -112,22 +154,10 @@ impl ImagePlanner for TokenCountPlanner {
             .iter()
             .map(|image| self.parts.processor.calculate_num_tokens(image.width, image.height))
             .collect::<std::result::Result<_, _>>()?;
-        let batch = PreprocessedEncoderInputs {
-            encoder_input: ndarray::ArrayD::<f32>::zeros(vec![0]).into(),
+        self.parts.plan_layout(BatchLayout {
             feature_token_counts,
             item_sizes: images.iter().map(|&image| (self.item_size)(image)).collect(),
             model_specific: HashMap::new(),
-        };
-        match self.parts.spec.prompt_replacements_for(&self.parts.context, &batch) {
-            Ok(replacements) => {
-                Ok(replacements.into_iter().map(|replacement| ItemPlan { replacement }).collect())
-            }
-            // A checkpoint whose replacements read a field only preprocessing
-            // produces.
-            Err(Error::MultimodalSpec(ModelRegistryError::InvalidPreprocessedField { .. })) => {
-                Err(unsupported())
-            }
-            Err(error) => Err(error),
-        }
+        })
     }
 }

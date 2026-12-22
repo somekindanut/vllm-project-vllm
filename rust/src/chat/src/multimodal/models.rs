@@ -19,6 +19,7 @@ use super::{MmModality, MultimodalRegistry};
 mod hy_v4_vl;
 mod inkling2;
 mod muse_spark;
+mod planners;
 mod step3_vl;
 
 /// Register the built-in multimodal specs, model type aliases, image planners,
@@ -51,10 +52,10 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         "inkling",
         "inkling2",
         "kimi_k25",
-        "llava",
         "llava_next",
         "minimax_m3",
         "muse_spark",
+        "nemotron_vl_tiled",
         "phi3_v",
         "qwen3_omni",
         "qwen3_vl",
@@ -62,7 +63,17 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     ] {
         registry.register_image_planner(spec_name, TokenCountPlanner::height_width);
     }
-    registry.register_image_planner("kimi_k3", TokenCountPlanner::width_height);
+    registry
+        .register_image_planner("kimi_k3", TokenCountPlanner::width_height)
+        // Layouts whose replacements read more than a token count, or whose
+        // token counts follow the request's budget.
+        .register_image_planner("llama4", planners::llama4::Llama4Planner::build)
+        .register_image_planner("llava", planners::llava::build)
+        .register_image_planner(
+            "nemotron_vl",
+            planners::nemotron_vl::NemotronVlPlanner::build,
+        )
+        .register_image_planner("step3_vl", step3_vl::Step3VLPlanner::build);
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
     // it serves.
