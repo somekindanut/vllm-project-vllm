@@ -334,17 +334,18 @@ class FileSystemTierManager(SecondaryTierManager):
             return LookupResult.RETRY
         return LookupResult.HIT if result else LookupResult.MISS
 
-    @override
-    def submit_store(self, job_metadata: TransferJob) -> None:
+    def _submit(self, job_metadata: TransferJob) -> None:
         record = _JobRecord(job_metadata)
         self._job_records[job_metadata.job_id] = record
-        self._pool.enqueue(job_metadata)
+        self._pool.enqueue(job_metadata.job_id, job_metadata, job_metadata.is_promotion)
+
+    @override
+    def submit_store(self, job_metadata: TransferJob) -> None:
+        return self._submit(job_metadata)
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
-        record = _JobRecord(job_metadata)
-        self._job_records[job_metadata.job_id] = record
-        self._pool.enqueue(job_metadata)
+        return self._submit(job_metadata)
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
@@ -355,10 +356,6 @@ class FileSystemTierManager(SecondaryTierManager):
         results = []
         for finished in self._pool.get_finished():
             job_id = finished.job_id
-
-            if (exc := self._job_errors.get(job_id)) is not None:
-                raise exc
-
             record = self._job_records.pop(job_id)
             block_count = record.transferred_blocks()
             transfer_bytes = (
@@ -370,9 +367,9 @@ class FileSystemTierManager(SecondaryTierManager):
             ) is not None:
                 # Successful store makes previously absent keys known-present.
                 self._lookup_manager.mark_present(success_keys)
-                self._add_stored_event(
-                    success_keys, record.job.positions, record.job.req_context
-                )
+                if finished.success:
+                    self._add_stored_event(
+                        success_keys, record.job.positions, record.job.req_context
                     )
 
             successful_keys = None

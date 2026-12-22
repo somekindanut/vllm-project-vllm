@@ -1646,10 +1646,15 @@ def test_load_materialize_raises_surfaces_original_error(fs_tier):
 
     tier._pool.get_finished = get_finished_after_job_done
     try:
-        with pytest.raises(RuntimeError, match="alloc fail"):
-            tier.get_finished_jobs()
+        results = list(tier.get_finished_jobs())
     finally:
         tier._pool.get_finished = orig_get_finished
+
+    assert [(r.job_id, r.success) for r in results] == [(7, False)]
+    assert tier._job_records == {}
+    # The original allocation error surfaces on the next poll.
+    with pytest.raises(RuntimeError, match="alloc fail"):
+        tier.get_finished_jobs()
 
 
 def test_fs_tier_many_keys(tmp_path):
@@ -1683,7 +1688,7 @@ def test_fs_tier_many_keys(tmp_path):
         ),
         # alloc fail promotion
         TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=3,
             req_context=_CTX,
             keys=[key(32)],
@@ -1755,7 +1760,7 @@ class TestBatchPreparation:
         job = TieringTransferJob(
             job_id=1,
             req_context=_CTX,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             keys=[key(i) for i in (allocated_ids or [1, 2])],
             alloc_fn=lambda _keys, _positions, _ctx: allocation,
         )

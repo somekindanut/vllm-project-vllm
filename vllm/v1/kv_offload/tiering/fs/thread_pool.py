@@ -15,11 +15,11 @@ from math import inf
 from typing import Generic, NamedTuple, TypeVar
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.tiering.base import TransferJob
 
 logger = init_logger(__name__)
 
 _JobIdT = TypeVar("_JobIdT")
+_JobT = TypeVar("_JobT")
 
 
 class FinishedJob(NamedTuple, Generic[_JobIdT]):
@@ -235,7 +235,7 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                         self._idle.notify_all()
 
 
-class BatchingDualQueueThreadPool:
+class BatchingDualQueueThreadPool(Generic[_JobIdT, _JobT]):
     """Receives a prepare_batch_fn from the caller that inputs a TransferJob
     and returns a set of Callables that is eventually submitted to the
     DualQueueThreadPool. The submission to DualQueueThreadPool is throttled
@@ -243,13 +243,12 @@ class BatchingDualQueueThreadPool:
     """
 
     BatchFn = Callable[[], None]
-    PrepareBatchesFn = Callable[[TransferJob, int], list[BatchFn] | None]
 
     def __init__(
         self,
         n_read_threads: int,
         n_write_threads: int,
-        prepare_batches_fn: PrepareBatchesFn,
+        prepare_batches_fn: Callable[[_JobT, int], list[BatchFn] | None],
         thread_name_prefix: str = "fs_secondary_tier",
     ) -> None:
         self._work_pool = DualQueueThreadPool(
@@ -261,8 +260,8 @@ class BatchingDualQueueThreadPool:
         self._prepare_batches_fn = prepare_batches_fn
 
         self._stop = False
-        self._load_job_q: deque[TransferJob] = deque()
-        self._store_job_q: deque[TransferJob] = deque()
+        self._load_job_q: deque[tuple[_JobIdT, _JobT]] = deque()
+        self._store_job_q: deque[tuple[_JobIdT, _JobT]] = deque()
         self._inflight_jobs: int = 0
         self._finished_q: deque[FinishedJob] = deque()
         # Lock protects _load_job_q, _store_job_q and _inflight_jobs
@@ -307,14 +306,14 @@ class BatchingDualQueueThreadPool:
         ):
             self._store_waker.set()
 
-    def enqueue(self, job: TransferJob) -> None:
+    def enqueue(self, job_id: _JobIdT, job: _JobT, is_load: bool) -> None:
         with self._lock:
             self._inflight_jobs += 1
-            if job.is_promotion:
-                self._load_job_q.append(job)
+            if is_load:
+                self._load_job_q.append((job_id, job))
                 self._load_waker.set()
             else:
-                self._store_job_q.append(job)
+                self._store_job_q.append((job_id, job))
                 self._store_waker.set()
 
     def wait_idle(self) -> None:
@@ -376,7 +375,7 @@ class BatchingDualQueueThreadPool:
                 with self._lock:
                     if self._stop:
                         return
-                    job = job_q.popleft()
+                    job_id, job = job_q.popleft()
 
                 # job setup happens outside any thread_pool lock.
                 work_items = None
@@ -385,19 +384,19 @@ class BatchingDualQueueThreadPool:
                 except Exception as exc:
                     logger.error(
                         "Job %s preparation failed: %s",
-                        job.job_id,
+                        job_id,
                         exc,
                     )
 
                 if work_items is None:
                     # prepare batches failed.
                     self._finished_q.append(
-                        FinishedJob(job.job_id, False, 0, time.monotonic())
+                        FinishedJob(job_id, False, 0, time.monotonic())
                     )
                 elif len(work_items) == 0:
                     # no work to do.
                     self._finished_q.append(
-                        FinishedJob(job.job_id, True, 0, time.monotonic())
+                        FinishedJob(job_id, True, 0, time.monotonic())
                     )
                 else:
                     with self._wp_shutdown_lock:
@@ -405,11 +404,11 @@ class BatchingDualQueueThreadPool:
                             return
                         if is_load:
                             self._work_pool.enqueue_load(
-                                job.job_id, len(work_items), work_items
+                                job_id, len(work_items), work_items
                             )
                         else:
                             self._work_pool.enqueue_store(
-                                job.job_id, len(work_items), work_items
+                                job_id, len(work_items), work_items
                             )
 
                 with self._lock:

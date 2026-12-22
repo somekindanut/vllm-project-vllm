@@ -29,7 +29,7 @@ from vllm.v1.kv_offload.tiering.fs.thread_pool import (
     BatchingDualQueueThreadPool,
     DualQueueThreadPool,
 )
-from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
+from vllm.v1.kv_offload.tiering.manager import JobKind, TieringTransferJob
 
 _TIMEOUT = 5.0
 _CTX = ReqContext(req_id="thread-pool-test")
@@ -70,18 +70,18 @@ def make_job(
             return (list(keys), slots) if slots is not None else None
 
         return TieringTransferJob(
+            kind=JobKind.PROMOTION,
             job_id=job_id,
             req_context=_CTX,
             keys=keys,
-            is_promotion=True,
             alloc_fn=allocate,
         )
     assert chunk_ids is not None
     return TieringTransferJob(
+        kind=JobKind.STORE,
         job_id=job_id,
         req_context=_CTX,
         keys=keys,
-        is_promotion=False,
         chunk_ids=np.array(chunk_ids, dtype=np.int64),
     )
 
@@ -299,7 +299,7 @@ def test_work_pop_refills_queue(monkeypatch, is_load):
         job1 = make_job(1, [key(1)], [0], is_promotion=is_load)
         job2 = make_job(2, [key(2)], [1], is_promotion=is_load)
 
-        pool.enqueue(job1)
+        pool.enqueue(job1.job_id, job1, job1.is_promotion)
         _wait_for(
             lambda: (
                 pool._work_pool.num_pending_work() == staged
@@ -307,7 +307,7 @@ def test_work_pop_refills_queue(monkeypatch, is_load):
             ),
             "populate worker hasn't reached wait for job1",
         )
-        pool.enqueue(job2)
+        pool.enqueue(job2.job_id, job2, job2.is_promotion)
         # populate worker wakes up, sees that the work_q is full and goes
         # back to wait.
         _wait_for(
@@ -392,7 +392,9 @@ def test_wait_idle_waits_for_preparation_and_io(fs_tier, monkeypatch):
         assert store_gate.entered.wait(_TIMEOUT), "The store did not start"
 
         _seed_block(tier, key(2), 0)
-        tier.submit_load(TieringTransferJob(2, _CTX, [key(2)], True, alloc_fn))
+        tier.submit_load(
+            TieringTransferJob(2, _CTX, [key(2)], JobKind.PROMOTION, alloc_fn)
+        )
         assert alloc_gate.entered.wait(_TIMEOUT), "The alloc did not start"
 
         idle = run_in_background(pool.wait_idle)
@@ -455,7 +457,9 @@ def test_shutdown_stops_preparation_and_io(fs_tier, monkeypatch):
         tier.submit_store(make_job(2, [key(2)], [1]))
         # Gated load in materialization
         _seed_block(tier, key(3), 0)
-        tier.submit_load(TieringTransferJob(3, _CTX, [key(3)], True, gated_alloc_fn))
+        tier.submit_load(
+            TieringTransferJob(3, _CTX, [key(3)], JobKind.PROMOTION, gated_alloc_fn)
+        )
 
         assert store_gate.entered.wait(_TIMEOUT), "The first store did not start"
         _wait_for(lambda: bool(work_pool._store_q), "The second store was not staged")
