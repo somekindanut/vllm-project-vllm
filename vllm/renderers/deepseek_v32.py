@@ -32,6 +32,18 @@ class DeepseekV32Renderer(BaseHfRenderer[DeepseekV32Tokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+    ) -> bool:
+        role = messages[-1]["role"] if messages else None
+        if role == "tool":
+            return False
+        if role == "assistant":
+            return params.continue_final_message
+        return super().continues_chat_message(messages, params)
+
     def _apply_chat_template(self, *args, **kwargs):
         return self.get_tokenizer().apply_chat_template(*args, **kwargs)
 

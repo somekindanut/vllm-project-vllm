@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from contextlib import contextmanager
+
+import pytest
+
+from tests.config_utils import create_test_vllm_config
+from vllm.entrypoints.openai.chat_completion.message_assembly import get_echo_content
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.exceptions import VLLMValidationError
+from vllm.renderers.deepseek_v32 import DeepseekV32Renderer
+from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
+from vllm.renderers.ergo import ErgoRenderer
+from vllm.renderers.hf import HfRenderer
+from vllm.renderers.mistral import MistralRenderer
+from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.params import ChatParams, RawChatParams
+from vllm.renderers.types import ChatTemplateConfig
+
+
+# === Helpers ==================================================================
+
+
+@contextmanager
+def _make_online_renderer(renderer_cls):
+    renderer = renderer_cls(create_test_vllm_config(), tokenizer=None)
+    try:
+        yield OnlineRenderer(renderer.model_config, renderer, request_logger=None)
+    finally:
+        renderer.shutdown()
+
+
+def _make_request(role="assistant", **kwargs):
+    return ChatCompletionRequest(
+        messages=[{"role": role, "content": "prefix"}], **kwargs
+    )
+
+
+def _call_role_and_echo(renderer_cls, request):
+    with _make_online_renderer(renderer_cls) as online:
+        role = online.get_chat_response_role(request, "bot")
+        return role, get_echo_content(request.messages, role)
+
+
+# === Continuation flags =======================================================
+
+
+class TestChatContinuationFlags:
+    """Explicit flags override defaults. Implicit defaults stay out of kwargs."""
+
+    def test_implicit_flags_do_not_change_template_kwargs(self, make_renderer) -> None:
+        request = RawChatParams(chat_template_kwargs=None)
+        resolved = make_renderer().resolve_chat_params(request)
+
+        assert isinstance(resolved, ChatParams)
+        assert resolved.chat_template_kwargs == {}
+        assert resolved.add_generation_prompt is True
+        assert resolved.continue_final_message is False
+        kwargs = resolved.get_apply_chat_template_kwargs()
+        assert "add_generation_prompt" not in kwargs
+        assert "continue_final_message" not in kwargs
+
+    @pytest.mark.parametrize(("override", "expected"), [(None, True), (False, False)])
+    def test_request_flag_inherits_only_when_unset(
+        self, make_renderer, override, expected
+    ):
+        config = ChatTemplateConfig(
+            default_chat_template_kwargs={
+                "add_generation_prompt": True,
+                "continue_final_message": True,
+            }
+        )
+        renderer = make_renderer(chat_template_config=config)
+        overrides = {"add_generation_prompt": False, "continue_final_message": override}
+        resolved = renderer.resolve_chat_params(
+            RawChatParams(chat_template_kwargs=overrides)
+        )
+
+        assert resolved.add_generation_prompt is False
+        assert resolved.continue_final_message is expected
+        kwargs = resolved.get_apply_chat_template_kwargs()
+        assert kwargs["add_generation_prompt"] is False
+        assert kwargs["continue_final_message"] is expected
+        assert overrides["continue_final_message"] is override
+
+    def test_both_flags_true_raises_validation_error(self):
+        with pytest.raises(VLLMValidationError, match="Cannot set both"):
+            _make_request(add_generation_prompt=True, continue_final_message=True)
+
+
+# === Response role and echo ===================================================
+
+
+class TestResponseRole:
+    """Continuation selects the last role. Echo includes only matching content."""
+
+    def test_default_flags_use_configured_role(self):
+        assert _call_role_and_echo(DeepseekV32Renderer, _make_request()) == ("bot", "")
+
+    @pytest.mark.parametrize(
+        "chat_request",
+        [None, ChatCompletionRequest(messages=[], add_generation_prompt=False)],
+    )
+    def test_missing_history_uses_configured_role(self, chat_request):
+        with _make_online_renderer(HfRenderer) as online:
+            assert online.get_chat_response_role(chat_request, "bot") == "bot"
+
+    @pytest.mark.parametrize(
+        "renderer_cls, continue_final, role, echo",
+        [
+            (HfRenderer, False, "assistant", "prefix"),
+            (DeepseekV32Renderer, False, "bot", ""),
+            (DeepseekV32Renderer, True, "assistant", "prefix"),
+            (DeepseekV4Renderer, False, "bot", ""),
+            (DeepseekV41Renderer, False, "bot", ""),
+            (DeepseekV41Renderer, True, "assistant", "prefix"),
+            (ErgoRenderer, False, "bot", ""),
+            (ErgoRenderer, True, "assistant", "prefix"),
+            (MistralRenderer, False, "bot", ""),
+            (MistralRenderer, True, "assistant", "prefix"),
+        ],
+    )
+    def test_final_assistant_uses_renderer_continuation_rule(
+        self, renderer_cls, continue_final, role, echo
+    ):
+        request = _make_request(
+            add_generation_prompt=False, continue_final_message=continue_final
+        )
+        assert _call_role_and_echo(renderer_cls, request) == (role, echo)
+
+    def test_v32_user_without_generation_prompt_keeps_user_role(self):
+        request = _make_request(role="user", add_generation_prompt=False)
+        assert _call_role_and_echo(DeepseekV32Renderer, request) == ("user", "prefix")
+
+    def test_v32_closed_tool_result_uses_configured_role_without_echo(self):
+        request = ChatCompletionRequest(
+            messages=[
+                {"role": "user", "content": "Weather?"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "weather", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+            ],
+            add_generation_prompt=False,
+            echo=True,
+        )
+        assert _call_role_and_echo(DeepseekV32Renderer, request) == ("bot", "")
+
+    def test_ergo_user_with_continuation_uses_configured_role(self):
+        request = _make_request(
+            role="user", add_generation_prompt=False, continue_final_message=True
+        )
+        assert _call_role_and_echo(ErgoRenderer, request) == ("bot", "")
+
+
+# === Unsupported continuation =================================================
+
+
+class TestDeepSeekV4:
+    """V4 rejects explicit and inferred continuation before tokenization."""
+
+    def test_explicit_continuation_raises_validation_error(self):
+        request = _make_request(
+            add_generation_prompt=False, continue_final_message=True
+        )
+        with _make_online_renderer(DeepseekV4Renderer) as online:
+            params = online.effective_chat_params(request)
+            with pytest.raises(VLLMValidationError, match="DeepSeek V4") as exc:
+                online.renderer.render_messages(request.messages, params)
+            assert exc.value.parameter == "continue_final_message"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["incomplete", "in_progress"])
+    async def test_partial_response_raises_validation_error(self, status):
+        request = ResponsesRequest(
+            input=[
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": status,
+                    "content": [
+                        {"type": "output_text", "text": "1, 2,", "annotations": []}
+                    ],
+                }
+            ]
+        )
+        with _make_online_renderer(DeepseekV4Renderer) as online:
+            with pytest.raises(VLLMValidationError, match="DeepSeek V4") as exc:
+                await online.render_responses(request)
+            assert exc.value.parameter == "continue_final_message"
