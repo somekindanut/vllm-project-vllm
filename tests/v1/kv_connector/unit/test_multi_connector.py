@@ -50,6 +50,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
     NixlKVConnectorStats,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingWorkerMetadata,
+)
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -548,6 +551,79 @@ def _range_loads(connector: MultiConnector):
 
 def _range_connector(options, policy="range_aware", role=KVConnectorRole.SCHEDULER):
     return MultiConnector(_range_config(options, policy), role, _range_cache())
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+@pytest.mark.parametrize("report", ["failed_sync_recving", "invalid_block_ids"])
+def test_failed_sync_load_is_not_offloaded(report, policy):
+    """KV computed from a sibling's failed synchronous load must not be served
+    from the offload tier, and a later request must be able to store the prefix."""
+    offloading = {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"cpu_bytes_to_use": 1 << 24},
+    }
+    sync_loader = {
+        "kv_connector": "MockKVConnector",
+        "kv_connector_module_path": "tests.v1.kv_connector.unit.utils",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"matched_tokens": 32, "is_async": False},
+    }
+    scheduler = create_scheduler(
+        create_vllm_config(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"connectors": [offloading, sync_loader]},
+            kv_load_failure_policy=policy,
+            disable_hybrid_kv_cache_manager=True,
+        ),
+        num_blocks=100,
+    )
+
+    def offload_metadata(output):
+        assert isinstance(output.kv_connector_metadata, MultiKVConnectorMetadata)
+        return output.kv_connector_metadata.metadata[0]
+
+    def update(output, **kv_connector_output):
+        reqs = [scheduler.requests[req_id] for req_id in output.num_scheduled_tokens]
+        scheduler.update_from_output(
+            output, create_model_runner_output(reqs, **kv_connector_output)
+        )
+
+    def add_request(request_id):
+        scheduler.add_request(
+            create_request(
+                request_id, num_tokens=50, common_prefix_len=50, max_tokens=1
+            )
+        )
+
+    add_request(1)
+    output = scheduler.schedule()
+    stores = offload_metadata(output).store_jobs
+    assert stores
+    loaded_block_ids = scheduler.kv_cache_manager.get_block_ids("id-1")[0][:2]
+    failed = {
+        "failed_sync_recving": {"id-1"},
+        "invalid_block_ids": set(loaded_block_ids),
+    }
+    update(output, **{report: failed[report]})
+
+    # The worker completes the store issued in the step of the failed load. Under
+    # the recompute policy, the request is recomputed in this step.
+    done = OffloadingWorkerMetadata(dict.fromkeys(stores, 1))
+    update(
+        scheduler.schedule(),
+        kv_connector_worker_meta=MultiKVConnectorWorkerMetadata((done, None)),
+    )
+    assert not scheduler.requests
+
+    # Without the GPU prefix cache, only the offload tier could serve the prompt.
+    assert scheduler.reset_prefix_cache()
+    add_request(2)
+    offload_meta = offload_metadata(scheduler.schedule())
+    assert not offload_meta.load_jobs
+    assert offload_meta.store_jobs
 
 
 @pytest.mark.parametrize(
