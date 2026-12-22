@@ -459,6 +459,12 @@ class SamplingParams(
     already-returned prefix to avoid duplicating routing for prompt tokens
     covered by earlier turns. Default 0 returns routing for all prompt
     tokens."""
+    aux_output_range: tuple[int, int | None] | None = (0, None)
+    """Absolute token positions `[start, end)` to collect through the auxiliary
+    object store. Default `(0, None)` preserves full collection and
+    `routed_experts_prompt_start`. `None` or an empty range disables collection.
+    An explicit window overrides `routed_experts_prompt_start`.
+    """
     trace_decode_token_ids: list[int] | None = None
     """If provided, forces the engine to emit this predetermined sequence of
     token IDs during decoding instead of sampling randomly. Real logprobs are
@@ -501,6 +507,7 @@ class SamplingParams(
         repetition_detection: RepetitionDetectionParams | None = None,
         logprob_token_ids: list[int] | None = None,
         routed_experts_prompt_start: int = 0,
+        aux_output_range: tuple[int, int | None] | None = (0, None),
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
     ) -> "SamplingParams":
@@ -569,6 +576,7 @@ class SamplingParams(
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
+            aux_output_range=aux_output_range,
             trace_decode_token_ids=trace_decode_token_ids,
         )
 
@@ -676,6 +684,23 @@ class SamplingParams(
 
     def _verify_args(self) -> None:
         _verify_num_sequences(self.n, "n")
+        if self.aux_output_range is not None:
+            window = self.aux_output_range
+            if (
+                not isinstance(window, (tuple, list))
+                or len(window) != 2
+                or type(window[0]) is not int
+                or window[0] < 0
+                or (
+                    window[1] is not None
+                    and (type(window[1]) is not int or window[1] < window[0])
+                )
+            ):
+                raise VLLMValidationError(
+                    "aux_output_range must be (start >= 0, end >= start or None)",
+                    parameter="aux_output_range",
+                )
+            self.aux_output_range = (window[0], window[1])
         if self.extra_args:
             self._verify_extra_args()
         if not -2.0 <= self.presence_penalty <= 2.0:

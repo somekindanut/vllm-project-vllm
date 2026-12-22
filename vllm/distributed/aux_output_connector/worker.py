@@ -107,6 +107,9 @@ class _ObjectRun:
     blocks: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)
     writes: list[AuxObject] = field(default_factory=list)
     extra_metadata: dict[str, str] = field(default_factory=dict)
+    window_start: int = 0
+    window_end: int | None = None
+    closed: bool = False
 
     def add(
         self,
@@ -115,6 +118,8 @@ class _ObjectRun:
         *,
         extra_metadata: dict[str, str] | None = None,
     ) -> None:
+        if self.closed:
+            return
         if extra_metadata:
             self.extra_metadata.update(extra_metadata)
         num_rows = len(fields["token_ids"])
@@ -122,13 +127,23 @@ class _ObjectRun:
             # A step scheduled while drafts were in flight starts after the
             # ones rejected: its rows follow those kept.
             token_start = self.end
+        end = token_start + num_rows
+        start = max(token_start, self.window_start)
+        stop = min(end, self.window_end) if self.window_end is not None else end
+        previous_end, self.end = self.end, end
+        if stop <= start:
+            return
+        fields = {
+            k: v[start - token_start : stop - token_start] for k, v in fields.items()
+        }
+        token_start, num_rows = start, stop - start
         size = self.block_size
-        if token_start < self.end:
-            for block in range(token_start // size, cdiv(self.end, size)):
+        if token_start < previous_end:
+            for block in range(token_start // size, cdiv(previous_end, size)):
                 if (buffer := self.blocks.get(block)) is not None:
                     self.blocks[block] = {k: v.copy() for k, v in buffer.items()}
         position = token_start
-        self.end = end = token_start + num_rows
+        end = token_start + num_rows
         pool = self.array_pool
         while position < end:
             block, offset = divmod(position, size)
@@ -190,6 +205,11 @@ class _ObjectRun:
             evicted = self.blocks.pop(block)
             if recyclable is not None and self.array_pool is not None:
                 recyclable.extend(evicted.values())
+        if self.window_end is not None and any(
+            end >= self.window_end for _, _, end in ready
+        ):
+            self.closed = True
+            self.blocks.clear()
         return objects
 
     def _fields(self, start: int, end: int) -> dict[str, np.ndarray]:
@@ -244,6 +264,7 @@ class PendingAuxOutput:
     num_rejected: np.ndarray | None = None
     # Object delivery: the run each request's rows go to.
     runs: dict[str, _ObjectRun] = field(default_factory=dict)
+    copy_slices: list[slice] | None = None
 
     def enqueue_cpu_copy(
         self, num_sampled: np.ndarray, num_rejected: np.ndarray
@@ -251,18 +272,20 @@ class PendingAuxOutput:
         """Enqueue asynchronous D2H copies; call on the output copy stream."""
         self.num_sampled = num_sampled
         self.num_rejected = num_rejected
+        if self.copy_slices == []:
+            return
         slot = self.connector._next_d2h_slot()
         if self.routed_experts_gpu is not None:
             self.routed_experts = self.connector._copy_to_pinned_cpu(
-                self.routed_experts_gpu, "routed_experts", slot
+                self.routed_experts_gpu, "routed_experts", slot, self.copy_slices
             )
         for name, tensor in self.field_tensors_gpu.items():
             self.field_arrays[name] = self.connector._copy_to_pinned_cpu(
-                tensor, name, slot
+                tensor, name, slot, self.copy_slices
             )
         if self.input_ids_gpu is not None:
             self.input_ids = self.connector._copy_to_pinned_cpu(
-                self.input_ids_gpu, "input_ids", slot
+                self.input_ids_gpu, "input_ids", slot, self.copy_slices
             )
 
     def process_output(self) -> dict[str, AuxRequestOutput]:
@@ -370,7 +393,11 @@ class AuxOutputWorkerConnector(ABC):
         return slot
 
     def _copy_to_pinned_cpu(
-        self, src: torch.Tensor, field_name: str, slot: int
+        self,
+        src: torch.Tensor,
+        field_name: str,
+        slot: int,
+        slices: list[slice] | None = None,
     ) -> np.ndarray:
         slabs = self._pinned_slabs
         if slabs is None:
@@ -398,7 +425,11 @@ class AuxOutputWorkerConnector(ABC):
             )
             slabs[key] = slab
         dst = slab[:need_rows]
-        dst.copy_(src, non_blocking=src.is_cuda)
+        if slices is None:
+            dst.copy_(src, non_blocking=src.is_cuda)
+        else:
+            for selected in slices:
+                dst[selected].copy_(src[selected], non_blocking=src.is_cuda)
         if src.is_cuda:
             src.record_stream(torch.cuda.current_stream())
         return dst.numpy()
@@ -473,7 +504,7 @@ class AuxOutputWorkerConnector(ABC):
             )
             self._pending_outputs.append(pending_output)
             self._track_output(pending_output)
-        if pending_output.runs:
+        if pending_output.runs and pending_output.copy_slices != []:
             # The next step overwrites the input buffer in stream order after
             # this copy.
             pending_output.input_ids_gpu = input_batch.input_ids[:num_rows].clone()
@@ -844,6 +875,36 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
         pending.runs = {
             request_id: self._runs[request_id] for request_id in pending.request_ids
         }
+        if all(
+            run.window_start == 0 and run.window_end is None
+            for run in pending.runs.values()
+        ):
+            return
+        pending.copy_slices = []
+        for i, request_id in enumerate(pending.request_ids):
+            run = pending.runs[request_id]
+            if run.closed:
+                continue
+            start, end = pending.query_start_loc[i : i + 2]
+            token_start = int(pending.token_starts[i])
+            # CPU positions are optimistic while async speculative steps are
+            # in flight. Cover every possible accepted position without a sync.
+            slack = sum(
+                int(p.query_start_loc[j + 1] - p.query_start_loc[j])
+                for p in self._pending_outputs
+                if p is not pending
+                for j, r in enumerate(p.request_ids)
+                if r == request_id and p.runs.get(r) is run
+            )
+            lower = min(token_start, run.end) if run.end >= 0 else token_start - slack
+            lo = start + max(0, run.window_start - token_start)
+            hi = (
+                end
+                if run.window_end is None
+                else min(end, start + run.window_end - lower)
+            )
+            if lo < hi:
+                pending.copy_slices.append(slice(int(lo), int(hi)))
 
     def process_output(self, pending: PendingAuxOutput) -> dict[str, AuxRequestOutput]:
         """Add one consumed R3 snapshot to the runs it covers and write the
@@ -860,12 +921,25 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
                 extra_meta = pending.extra_metadata or None
                 input_ids = pending.input_ids
                 for request_id, token_start, _, _, kept in pending.kept_slices():
-                    assert input_ids is not None
+                    run = pending.runs[request_id]
+                    if input_ids is None:
+                        start = (
+                            min(token_start, run.end) if run.end >= 0 else token_start
+                        )
+                        end = start + kept.stop - kept.start
+                        assert (
+                            run.closed
+                            or run.window_start == run.window_end
+                            or end <= run.window_start
+                            or (run.window_end is not None and start >= run.window_end)
+                        )
+                        run.end = end
+                        objects.extend(run.take_ready(recyclable=recyclable))
+                        continue
                     fields: dict[str, np.ndarray] = {"token_ids": input_ids[kept]}
                     if routed_experts is not None:
                         fields["routed_experts"] = routed_experts[kept]
                     fields.update((n, a[kept]) for n, a in field_arrays.items())
-                    run = pending.runs[request_id]
                     run.add(token_start, fields, extra_metadata=extra_meta)
                     objects.extend(run.take_ready(recyclable=recyclable))
                 writer = self._writer
@@ -917,8 +991,12 @@ class ObjectAuxOutputWorkerConnector(AuxOutputWorkerConnector):
             self._runs.pop(request_id)
         pool = self._array_pool
         for request_id in metadata.object_runs or ():
+            start, end = (metadata.object_windows or {}).get(request_id, (0, None))
             self._runs[request_id] = _ObjectRun(
-                metadata.object_block_size, array_pool=pool
+                metadata.object_block_size,
+                array_pool=pool,
+                window_start=start,
+                window_end=end,
             )
         if objects and self._writer is not None:
             return (self._writer, objects, recyclable)
