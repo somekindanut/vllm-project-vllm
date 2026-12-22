@@ -4,22 +4,21 @@
 //! Image-modality preparation: batch preprocessing and per-item feature
 //! build.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
-use llm_multimodal::registry::ModelRegistryError;
 use llm_multimodal::{
     ImageFetchConfig, ImageFrame, ImageSource, MediaConnector, Modality, PreprocessedEncoderInputs,
-    PromptReplacement, VisionPreprocessingContext,
+    VisionPreprocessingContext,
 };
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 
+use super::plan::{ImagePlanner, MediaInfo};
 use super::timing::MM_STAGE_TARGET;
 use super::{
-    MmModality, MmProcessorCache, MultimodalModelInfo, PreparedMedia, RawMediaInput,
+    MmCachePins, MmModality, MultimodalModelInfo, PreparedMedia, RawMediaInput,
     VisionModalitySupport,
 };
-use crate::error::{Error, Result, multimodal};
+use crate::error::{Result, multimodal};
 
 /// Forward-kwargs name of the primary image encoder input.
 pub(super) const IMAGE_PRIMARY_KEY: &str = "pixel_values";
@@ -38,7 +37,7 @@ impl MultimodalModelInfo {
         sources: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
         model_dtype: ModelDtype,
         preprocessing_context: VisionPreprocessingContext,
-        mm_cache: Option<&MmProcessorCache>,
+        mm_cache: Option<&MmCachePins>,
     ) -> Result<PreparedMedia> {
         let support = self
             .image
@@ -115,53 +114,10 @@ impl MultimodalModelInfo {
         .map_err(|error| multimodal!("image preprocessing task failed: {error}"))?
     }
 
-    /// Whether this model's image placeholder layout can be derived from image
-    /// header dimensions via `calculate_num_tokens` without decoding pixels.
-    ///
-    /// Explicit allowlist of specs verified against full pixel preprocessing in
-    /// the exhaustive multimodal registry parity test. Excluded specs either
-    /// need `model_specific` tensors from full preprocessing (`llama4`,
-    /// `step3_vl`) or depend on the request token budget (`nemotron_vl`,
-    /// `nemotron_vl_tiled`). Under `llava`, checkpoints using the Pixtral
-    /// vision tower require `model_specific["image_sizes"]`, which the
-    /// header-only plan detects via `InvalidPreprocessedField`. Images of
-    /// excluded models are still planned, by full preprocessing; see
-    /// [`Self::plan_pre_expanded_images`].
-    // TODO: use a processor/spec capability flag once llm-multimodal exposes one.
-    pub(super) fn supports_lightweight_image_expansion(&self) -> bool {
-        let Some(image) = &self.image else {
-            return false;
-        };
-        matches!(
-            image.spec.raw.name(),
-            "deepseek_v41"
-                | "gemma4"
-                | "glm53_flash"
-                | "hy_v4_vl"
-                | "inkling"
-                | "inkling2"
-                | "kimi_k25"
-                | "kimi_k3"
-                | "llava"
-                | "llava_next"
-                | "minimax_m3"
-                | "muse_spark"
-                | "phi3_v"
-                | "qwen3_omni"
-                | "qwen3_vl"
-                | "qwen_vl"
-        )
-    }
-
-    /// Compute exact placeholder replacements for fetched images and return
+    /// Read the headers of fetched images (no pixel decoding or tensor
+    /// allocation), plan their prompt replacements with `planner`, and return
     /// the prepared media alongside each image's encoded bytes and
     /// `content:<blake3>` hash.
-    ///
-    /// Images of models in [`Self::supports_lightweight_image_expansion`] are
-    /// planned from their headers alone, without decoding pixels or
-    /// allocating tensors. Other models' images are fully preprocessed with
-    /// `preprocessing_context`, exactly as the worker will, and only the
-    /// resulting replacements are kept.
     #[tracing::instrument(
         name = "mm_stage",
         target = MM_STAGE_TARGET,
@@ -170,8 +126,9 @@ impl MultimodalModelInfo {
     )]
     pub(super) async fn plan_pre_expanded_images(
         &self,
+        planner: &dyn ImagePlanner,
         sources: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
-        preprocessing_context: VisionPreprocessingContext,
+        budget: Option<usize>,
     ) -> Result<(PreparedMedia, Vec<(bytes::Bytes, String)>)> {
         let support = self
             .image
@@ -184,70 +141,36 @@ impl MultimodalModelInfo {
                 .map(|(input, key)| async move { self.decode_image_input(input, &key).await }),
         )
         .await?;
-        let raw_and_hashes: Vec<_> = frames
-            .iter()
-            .map(|frame| (frame.raw_bytes.clone(), format!("content:{}", frame.hash)))
-            .collect();
 
-        let replacements = match self.plan_images_from_headers(support, &frames)? {
-            Some(replacements) => replacements,
-            None => {
-                let preprocessed =
-                    self.preprocess_images(support, &frames, preprocessing_context).await?;
-                support.spec.prompt_replacements_for(&self.context, &preprocessed)?
-            }
-        };
-        if replacements.len() != raw_and_hashes.len() {
+        let images: Vec<MediaInfo> = frames
+            .iter()
+            .map(|frame| {
+                let size = frame.size();
+                MediaInfo {
+                    width: size.width,
+                    height: size.height,
+                }
+            })
+            .collect();
+        let plans = planner.plan(&images, budget)?;
+        if plans.len() != frames.len() {
             return Err(multimodal!(
-                "number of image prompt replacements {} does not match number of media items {}",
-                replacements.len(),
-                raw_and_hashes.len()
+                "number of image plans {} does not match number of media items {}",
+                plans.len(),
+                frames.len()
             ));
         }
 
+        let raw_and_hashes = frames
+            .iter()
+            .map(|frame| (frame.raw_bytes.clone(), format!("content:{}", frame.hash)))
+            .collect();
         let prepared = PreparedMedia::from_preprocessed(
             Modality::Image,
             support.placeholder.clone(),
-            replacements,
+            plans.into_iter().map(|plan| plan.replacement).collect(),
             Vec::new(),
         );
         Ok((prepared, raw_and_hashes))
-    }
-
-    /// Placeholder replacements for `frames` from their header dimensions
-    /// alone, or `None` when this model needs full preprocessing to know them.
-    fn plan_images_from_headers(
-        &self,
-        support: &VisionModalitySupport,
-        frames: &[Arc<ImageFrame>],
-    ) -> Result<Option<Vec<PromptReplacement>>> {
-        if !self.supports_lightweight_image_expansion() {
-            return Ok(None);
-        }
-        let mut feature_token_counts = Vec::with_capacity(frames.len());
-        let mut item_sizes = Vec::with_capacity(frames.len());
-        for frame in frames {
-            let size = frame.size();
-            feature_token_counts
-                .push(support.processor.calculate_num_tokens(size.width, size.height)?);
-            // `(width, height)`, as `DynamicImage::dimensions` reports them
-            // and as the processors whose replacements read the size (e.g.
-            // MoonViT for Kimi-K3) emit it.
-            item_sizes.push((size.width, size.height));
-        }
-
-        let synthetic = PreprocessedEncoderInputs {
-            encoder_input: ndarray::ArrayD::<f32>::zeros(vec![0]).into(),
-            feature_token_counts,
-            item_sizes,
-            model_specific: HashMap::new(),
-        };
-        match support.spec.prompt_replacements_for(&self.context, &synthetic) {
-            Ok(replacements) => Ok(Some(replacements)),
-            Err(Error::MultimodalSpec(ModelRegistryError::InvalidPreprocessedField { .. })) => {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
     }
 }
