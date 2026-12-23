@@ -26,7 +26,6 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import CommonAttentionMetadata, max_decode_query_len
-from vllm.v1.attention.backends.mla import indexer as indexer_backend
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.attention.ops.shardq import ShardQSplit, build_shardq_split
 
@@ -123,25 +122,16 @@ def dsv41_shardq_eligible(
     decision and no rank can stay behind while its peers exchange.
 
     Every prefill request must have reached 32K context and contribute at
-    least 1024 query tokens. The public ``sparse_mla_shard_q_min_tokens``
-    remains the generic minimum step-token floor. If the indexer's uniform
-    decode split would differ from ShardQ's split, the step stays
-    head-sharded.
+    least 1024 query tokens. The public `sparse_mla_shard_q_min_tokens`
+    remains the generic minimum step-token floor.
     """
     max_decode = max_decode_query_len(vllm_config)
     num_chunks = 2 * int(split.num_tokens_per_rank.size)
     # Mirror build_shardq_split()'s decode boundary: max_decode includes any
     # drafter-added query slots beyond the speculative tokens.
-    shardq_split = split_decodes_and_prefills(cm, decode_threshold=max_decode)
-    indexer_split = split_decodes_and_prefills(
-        cm,
-        decode_threshold=max_decode,
-        require_uniform=indexer_backend.indexer_requires_uniform_decodes(vllm_config),
-        treat_short_extends_as_decodes=not cm.pcp_partitioned,
+    num_decodes, _, _, num_prefill_tokens = split_decodes_and_prefills(
+        cm, decode_threshold=max_decode
     )
-    if shardq_split != indexer_split:
-        return False
-    num_decodes, _, _, num_prefill_tokens = shardq_split
     prefill_lens = cm.query_start_loc_cpu.diff().numpy()[num_decodes:]
     if prefill_lens.size == 0:
         return False

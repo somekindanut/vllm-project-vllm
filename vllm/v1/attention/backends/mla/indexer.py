@@ -1016,10 +1016,13 @@ def _supports_native_decode(next_n: int) -> bool:
 
 def _use_flattening(vllm_config: VllmConfig) -> bool:
     speculative_config = vllm_config.speculative_config
-    next_n = 1 + vllm_config.num_speculative_tokens
+    num_spec = getattr(vllm_config, "num_speculative_tokens", None)
+    if num_spec is None and speculative_config is not None:
+        num_spec = getattr(speculative_config, "num_speculative_tokens", 0)
+    next_n = 1 + (num_spec or 0)
     return not _supports_native_decode(next_n) or (
         speculative_config is not None
-        and speculative_config.enable_adaptive_verification
+        and getattr(speculative_config, "enable_adaptive_verification", False)
         and (
             _supports_flattened_device_query_lens()
             or _supports_deepseek_v4_flattened_device_query_lens(vllm_config)

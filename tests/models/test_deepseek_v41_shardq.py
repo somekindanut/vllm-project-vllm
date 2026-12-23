@@ -182,9 +182,7 @@ def test_long_context_tail_blocked_by_raised_public_min_tokens(tp_rank):
     """Raising the public floor also blocks shorter long-context tail chunks."""
     cm = _metadata([32768], [1024])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is not None
-    assert (
-        dsv41_shardq.build_dsv41_shardq(cm, _config(min_tokens=2048), CPU) is None
-    )
+    assert dsv41_shardq.build_dsv41_shardq(cm, _config(min_tokens=2048), CPU) is None
 
 
 def test_long_context_short_chunk_does_not_drag_short_prefills(tp_rank):
@@ -202,9 +200,7 @@ def test_long_context_short_chunk_does_not_drag_short_prefills(tp_rank):
 def test_public_min_tokens_cannot_override_long_context_query_floor(tp_rank):
     """Lowering the public floor does not lower the 1024 query-token floor."""
     short = _metadata([32768], [512])
-    assert (
-        dsv41_shardq.build_dsv41_shardq(short, _config(min_tokens=512), CPU) is None
-    )
+    assert dsv41_shardq.build_dsv41_shardq(short, _config(min_tokens=512), CPU) is None
     wide = _metadata([32768], [1024])
     assert (
         dsv41_shardq.build_dsv41_shardq(wide, _config(min_tokens=512), CPU) is not None
@@ -286,7 +282,7 @@ def test_indexer_uses_the_shared_decode_boundary(monkeypatch, tp_rank):
     assert split_decodes_and_prefills(
         cm,
         decode_threshold=builder.decode_threshold,
-        require_uniform=not (builder.use_flattening or builder.supports_varlen),
+        require_uniform=builder.requires_uniform_decodes,
         treat_short_extends_as_decodes=True,
     ) == (1, 1, 3, 4096)
 
@@ -302,10 +298,11 @@ def test_indexer_uniform_decode_boundary_mismatch_stays_head_sharded(
     config.speculative_config.max_num_new_slots_for_drafting = 0
 
     mixed = _metadata([32768, 32768, 32768], [2, 1, 4096])
-    assert shardq.build_shardq_split(mixed, config) is not None
+    assert shardq.build_shardq_split(mixed, config) is None
     assert dsv41_shardq.build_dsv41_shardq(mixed, config, CPU) is None
 
     uniform = _metadata([32768, 32768, 32768], [2, 2, 4096])
+    assert shardq.build_shardq_split(uniform, config) is not None
     assert dsv41_shardq.build_dsv41_shardq(uniform, config, CPU) is not None
 
 
@@ -315,8 +312,7 @@ def test_every_rank_takes_the_same_decision(tp_rank):
     wide = _metadata([32768, 32768], [8192, 2048])
     assert shardq.build_shardq_split(wide, config) is not None
     assert all(
-        _plan_on_rank(wide, config, tp_rank, rank) is not None
-        for rank in range(WORLD)
+        _plan_on_rank(wide, config, tp_rank, rank) is not None for rank in range(WORLD)
     )
 
     narrow = _metadata([32768, 32768], [8192, 512])
