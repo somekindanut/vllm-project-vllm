@@ -14,6 +14,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.multimodal.utils import get_mm_embedding_offsets
 from vllm.multimodal.video_prune import evs, vidcom2
 
 
@@ -446,3 +447,49 @@ def test_pruned_video_prefix_cache_hit_matches_recompute(
         positions[:, video_end:], recomputed[:, video_end:], rtol=0, atol=0
     )
     assert delta == recomputed_delta
+
+
+@pytest.mark.parametrize("split", [1, 4, -3], ids=["timestamp", "video", "last-frame"])
+def test_pruned_video_chunked_prefill(split: int):
+    """The positions consumed by each chunk must match the retained rows."""
+    grid = (4, 2, 2)
+    tokens, features, _, next_pos = _build_prompt(["video"], grid, 1, 8)
+    raw, _, original, _ = _build_prompt(["video"], grid, 1, None)
+    ids = torch.tensor(raw)
+    # The prompt puts all eight tokens in frame zero. The encoder keeps
+    # [4, 2, 0, 2], interleaved with timestamps and vision markers.
+    keep = ids != VIDEO_TOKEN_ID
+    rows = (~keep).nonzero().flatten()
+    keep[rows[:6]] = True
+    keep[rows[-2:]] = True
+    expected = original[:, keep]
+    placeholder = features[0].mm_position
+    start, end = placeholder.offset, placeholder.offset + placeholder.length
+    media = ids[keep][start:end]
+    channels = torch.vstack(
+        (
+            expected[:, start:end] - expected[0, start],
+            media == VISION_START_TOKEN_ID,
+            media == VIDEO_TOKEN_ID,
+        )
+    )
+    embedding = torch.cat([torch.zeros(placeholder.length, 1), channels.T], dim=1)
+    model = Qwen3VLForConditionalGeneration
+    positions, _ = model._get_mrope_input_positions(tokens, features, DummyConfig())
+    boundary = start + split if split > 0 else end + split
+    for lo, hi in [(0, boundary), (boundary, len(tokens))]:
+        chunk = embedding[max(lo, start) - start : min(hi, end) - start]
+        _, positions, delta = model._recompute_mrope_positions(
+            tokens,
+            [chunk],
+            positions,
+            lo,
+            VISION_START_TOKEN_ID,
+            IMAGE_TOKEN_ID,
+            VIDEO_TOKEN_ID,
+            multimodal_offsets=get_mm_embedding_offsets(features, lo, hi),
+        )
+        torch.testing.assert_close(
+            positions[:, lo:hi], expected[:, lo:hi], rtol=0, atol=0
+        )
+    assert len(tokens) + delta == next_pos
