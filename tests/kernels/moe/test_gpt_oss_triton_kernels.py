@@ -671,3 +671,156 @@ def test_masked_moe_sum_without_topk_ids():
     out = torch.empty((M, K), dtype=torch.bfloat16, device="cuda")
     masked_moe_sum(inp, None, out)
     torch.testing.assert_close(out, inp.float().sum(dim=1).to(torch.bfloat16))
+
+
+_GFX12X_EXP_DEC = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4}
+_GFX12X_EXP_BATCH = {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8}
+_GFX12X_EXP_32E_DEC = {"block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4}
+_GFX12X_EXP_32E_MID = {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4}
+
+
+@pytest.mark.parametrize(
+    (
+        "num_rows",
+        "num_experts",
+        "hidden_dim",
+        "inter_dim",
+        "dtype",
+        "has_expert_map",
+        "expected",
+    ),
+    [
+        (64, 128, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_DEC),
+        (512, 128, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_DEC),
+        (513, 128, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_BATCH),
+        (4, 32, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_32E_DEC),
+        (512, 32, 2880, 2880, torch.bfloat16, False, _GFX12X_EXP_32E_DEC),
+        (516, 32, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_32E_MID),
+        (768, 32, 2880, 2880, torch.bfloat16, False, _GFX12X_EXP_32E_MID),
+        (772, 32, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_BATCH),
+        (640, 32, 3072, 3072, torch.float16, False, _GFX12X_EXP_BATCH),
+        (640, 32, 3072, 3072, torch.bfloat16, True, _GFX12X_EXP_BATCH),
+        (640, 32, 4096, 3072, torch.bfloat16, False, _GFX12X_EXP_BATCH),
+        (640, 32, 3072, 4096, torch.bfloat16, False, _GFX12X_EXP_BATCH),
+    ],
+)
+def test_select_gfx12x_tiles_table(
+    num_rows: int,
+    num_experts: int,
+    hidden_dim: int,
+    inter_dim: int,
+    dtype: torch.dtype,
+    has_expert_map: bool,
+    expected: dict[str, int],
+) -> None:
+    import vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe as gptoss_moe  # noqa: E501
+
+    assert (
+        gptoss_moe._select_gfx12x_tiles(
+            num_rows,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            inter_dim=inter_dim,
+            dtype=dtype,
+            has_expert_map=has_expert_map,
+        )
+        == expected
+    )
+
+
+def test_constrain_gfx12x_tiles_noop_off_gfx12x(monkeypatch) -> None:
+    import vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe as gptoss_moe  # noqa: E501
+    import vllm.platforms.rocm as rocm_plat
+
+    recorded: list[dict[str, int]] = []
+    monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: False)
+    monkeypatch.setattr(
+        gptoss_moe,
+        "update_opt_flags_constraints",
+        lambda cfg: recorded.append(dict(cfg)),
+        raising=False,
+    )
+    gptoss_moe._constrain_gfx12x_tiles(
+        64,
+        num_experts=32,
+        hidden_dim=3072,
+        inter_dim=3072,
+        dtype=torch.bfloat16,
+        has_expert_map=False,
+    )
+    assert recorded == []
+
+
+@pytest.mark.parametrize("use_expert_map", [False, True])
+@pytest.mark.parametrize("entry", ["monolithic", "fused", "unfused"])
+def test_gfx12x_tiles_see_expert_map(monkeypatch, entry, use_expert_map) -> None:
+    """Every forward path remaps the ids before the matmuls, so each one must
+    tell the tile selection whether an expert_map was present."""
+    import importlib
+
+    import vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe as gptoss_moe  # noqa: E501
+
+    class _TilesSelected(Exception):
+        pass
+
+    def _stop_at_tiles(num_rows, **kwargs):
+        raise _TilesSelected(num_rows, kwargs["has_expert_map"])
+
+    monkeypatch.setattr(gptoss_moe, "triton_kernels_version", "3.8")
+    monkeypatch.setattr(gptoss_moe, "_constrain_cdna_tiles", lambda *a: None)
+    monkeypatch.setattr(gptoss_moe, "_constrain_gfx12x_tiles", _stop_at_tiles)
+
+    m, k, e, topk = 4, 16, 4, 2
+    x = torch.zeros((m, k), dtype=torch.bfloat16)
+    w1 = torch.zeros((e, k, 2 * k), dtype=torch.bfloat16)
+    w2 = torch.zeros((e, k, k), dtype=torch.bfloat16)
+    topk_weights = torch.ones((m, topk), dtype=torch.float32)
+    topk_ids = torch.zeros((m, topk), dtype=torch.int32)
+    expert_map = torch.arange(e, dtype=torch.int32) if use_expert_map else None
+    no_routing = (None, None, None)
+
+    if entry == "monolithic":
+        monkeypatch.setattr(
+            importlib.import_module("triton_kernels.topk"),
+            "topk",
+            lambda *a, **kw: (topk_weights, topk_ids, None),
+        )
+        monkeypatch.setattr(gptoss_moe, "make_routing_data", lambda *a: no_routing)
+
+        def run():
+            gptoss_moe.triton_kernel_moe_forward(
+                x, w1, w2, torch.zeros((m, e)), topk, True, expert_map=expert_map
+            )
+
+    else:
+        monkeypatch.setattr(gptoss_moe, "remap_topk_to_local", lambda ids, _: ids)
+        cls = {
+            "fused": gptoss_moe.OAITritonExperts,
+            "unfused": gptoss_moe.UnfusedOAITritonExperts,
+        }[entry]
+        experts = object.__new__(cls)
+        experts.quant_config = gptoss_moe.FUSED_MOE_UNQUANTIZED_CONFIG
+        monkeypatch.setattr(experts, "_make_routing_data", lambda *a: no_routing)
+
+        def run():
+            experts.apply(
+                output=torch.zeros_like(x),
+                hidden_states=x,
+                w1=w1,
+                w2=w2,
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                activation=gptoss_moe.MoEActivation.SWIGLUOAI,
+                global_num_experts=e,
+                expert_map=expert_map,
+                a1q_scale=None,
+                a2_scale=None,
+                workspace13=None,
+                workspace2=None,
+                expert_tokens_meta=None,
+                apply_router_weight_on_input=False,
+            )
+
+    with pytest.raises(_TilesSelected) as selected:
+        run()
+    assert selected.value.args == (m * topk, use_expert_map)
