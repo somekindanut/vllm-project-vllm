@@ -14,12 +14,15 @@ SM100 gate so SM120 does not acquire the MX-scale path by accident.
 """
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
+from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.attention.backends.mla import indexer
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV4IndexerBackend,
+    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
 )
 
@@ -112,8 +115,10 @@ def test_sm120_indexer_backend_rejects_without_deep_gemm(
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("num_spec_tokens", [1, 2, 3])
 def test_sm120_adaptive_verification_selects_flattening(
     monkeypatch: pytest.MonkeyPatch,
+    num_spec_tokens: int,
 ) -> None:
     """With the allowlist widened, the adaptive branch of `_use_flattening`
     has to hold on SM120 — that is what the gate was blocking."""
@@ -122,13 +127,26 @@ def test_sm120_adaptive_verification_selects_flattening(
 
     adaptive = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=True),
-        num_speculative_tokens=1,
+        num_speculative_tokens=num_spec_tokens,
     )
     fixed = SimpleNamespace(
         speculative_config=SimpleNamespace(enable_adaptive_verification=False),
-        num_speculative_tokens=1,
+        num_speculative_tokens=num_spec_tokens,
     )
 
     assert indexer._use_flattening(adaptive)
-    # next_n == 2 is native off SM90/SM100, so the fixed arm does not flatten.
+    assert (
+        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
+            cast(Any, adaptive), cast(Any, None)
+        )
+        == AttentionCGSupport.ALWAYS
+    )
+    # SM120 supports native multi-token decode for fixed MTP (next_n >= 1),
+    # matching SM120 next_n in (1, 2) and SM90 UNIFORM_BATCH CUDA-graph support.
     assert not indexer._use_flattening(fixed)
+    assert (
+        DeepseekV32IndexerMetadataBuilder.get_cudagraph_support(
+            cast(Any, fixed), cast(Any, None)
+        )
+        == AttentionCGSupport.UNIFORM_BATCH
+    )
