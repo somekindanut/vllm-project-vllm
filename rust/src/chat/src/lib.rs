@@ -77,15 +77,16 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::multimodal::MmFeatureSpec;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
-use vllm_llm::Llm;
+use vllm_llm::{Llm, MmInputs};
 use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_text::{Prompt, TextLlm, TextRequest, TextRequestProcessor};
 
 /// Chat request preparation shared by inference and render-only frontends.
 pub struct ChatRequestProcessor {
     backend: DynChatBackend,
-    /// Effective model dtype that media tensors are encoded in; multimodal
-    /// requests are rejected without one.
+    /// Effective model dtype that media tensors are encoded in. Without one,
+    /// a chat request's images are left encoded for a remote worker, and other
+    /// media is rejected.
     model_dtype: Option<ModelDtype>,
     /// Effective runtime context length. Absent for render-only frontends
     /// without a configured `--max-model-len`.
@@ -112,7 +113,8 @@ static OUTPUT_GRAMMAR_SKIPPED_ONCE: Once = Once::new();
 impl ChatRequestProcessor {
     /// Create a processor using the engine's effective model dtype and context
     /// length, from the engine handshake or, without an engine, from
-    /// configuration. Multimodal inputs need the model dtype.
+    /// configuration. Without a model dtype, media is not preprocessed, as
+    /// [`vllm_llm::LlmInfo::model_dtype`] describes.
     pub fn new(
         backend: DynChatBackend,
         model_dtype: Option<ModelDtype>,
@@ -188,31 +190,25 @@ impl ChatRequestProcessor {
         request: &ChatRequest,
         rendered: RenderedPrompt,
         mm_cache: Option<&multimodal::MmCachePins>,
-    ) -> Result<(Prompt, Option<MmFeatures>)> {
+    ) -> Result<(Prompt, Option<MmInputs>)> {
         let media_is_empty = match &rendered.media_order {
             Some(media_order) => media_order.is_empty(),
             None => !request.has_multimodal(),
         };
-        match self.model_dtype {
-            Some(model_dtype) => {
-                let _permit = if media_is_empty {
-                    None
-                } else {
-                    Some(self.acquire_media_permit().await)
-                };
-                multimodal::finalize_rendered_prompt(
-                    request,
-                    rendered,
-                    self.backend.multimodal_model_info(),
-                    model_dtype,
-                    self.max_model_len,
-                    mm_cache,
-                )
-                .await
-            }
-            None if media_is_empty => Ok((rendered.prompt, None)),
-            None => Err(Error::UnsupportedMultimodalRenderer),
-        }
+        let _permit = if media_is_empty {
+            None
+        } else {
+            Some(self.acquire_media_permit().await)
+        };
+        multimodal::finalize_rendered_prompt(
+            request,
+            rendered,
+            self.backend.multimodal_model_info(),
+            self.model_dtype,
+            self.max_model_len,
+            mm_cache,
+        )
+        .await
     }
 
     /// Prepare media for an already-tokenized request.
@@ -289,12 +285,12 @@ impl ChatRequestProcessor {
         // Taken before media placeholders are expanded, like Python.
         let prompt_text =
             request.return_prompt_text.then(|| rendered.prompt.as_text().cloned()).flatten();
-        let (prompt, mm_features) =
+        let (prompt, mm_inputs) =
             self.finalize_rendered_prompt(&request, rendered, mm_cache).await?;
         let text_request = TextRequest {
             request_id: request.request_id,
             prompt,
-            mm_features,
+            mm_inputs,
             sampling_params: request.sampling_params,
             decode_options: request.decode_options,
             intermediate: request.intermediate,
