@@ -260,7 +260,7 @@ def test_next_token_takes_images_when_the_model_does(qwen, multimodal):
 
 def _prompt_renderer(tokenizer):
     renderer = SimpleNamespace(
-        chat_template_config=None, get_tokenizer=lambda: tokenizer
+        chat_template_config=ChatTemplateConfig(), get_tokenizer=lambda: tokenizer
     )
     renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
     return renderer
