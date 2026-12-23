@@ -74,7 +74,11 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
 )
-from .ops.qsa_nvfp4_triton import max_nvfp4_splitk_partial_rows, qsa_nvfp4_triton
+from .ops.qsa_nvfp4_triton import (
+    max_nvfp4_splitk_partial_rows,
+    maybe_qsa_nvfp4_g2,
+    qsa_nvfp4_triton,
+)
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
     Qwen4ExpQSAHiSparseMetadataBuilder,
@@ -376,6 +380,19 @@ class Qwen4ExpQSAImpl(
             key_cache, value_cache = kv_cache.transpose(1, 2).split(
                 self.cache_head_size, dim=-1
             )
+            if nvidia_metadata.nvfp4_primts is None and maybe_qsa_nvfp4_g2(
+                query,
+                key_cache,
+                value_cache,
+                block_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                positions,
+                layer.indexer.compress_ratio,
+                out,
+                output_gate,
+            ):
+                return output
             if self.use_nvfp4_triton:
                 qsa_nvfp4_triton(
                     rows.query,
