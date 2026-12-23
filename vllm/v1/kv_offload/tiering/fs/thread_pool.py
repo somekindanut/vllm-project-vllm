@@ -239,7 +239,8 @@ class BatchingDualQueueThreadPool(Generic[_JobIdT, _JobT]):
     """Receives a prepare_batch_fn from the caller that inputs a TransferJob
     and returns a set of Callables that is eventually submitted to the
     DualQueueThreadPool. The submission to DualQueueThreadPool is throttled
-    to achieve on demand
+    to achieve on-demand materialization, governed by refill thresholds defined in
+    the constructor.
     """
 
     BatchFn = Callable[[], None]

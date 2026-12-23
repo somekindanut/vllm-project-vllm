@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Protocol, cast
 
 from typing_extensions import override
 
@@ -68,24 +68,28 @@ class _BatchResult:
     successful_keys: list[OffloadKey] | None = None
 
 
+class _TieringTransferJobLike(Protocol):
+    def is_materialized(self) -> bool: ...
+
+
 @dataclass
 class _JobRecord:
     """Per-job state shared by the submit path and get_finished_jobs."""
 
     job: TransferJob
-    is_materialized: bool = False  # is the job materialized
     batch_results: dict[int, _BatchResult | None] = field(default_factory=dict)
 
-    def __post_init__(self):
-        self.is_materialized = not self.job.is_promotion
+    @property
+    def is_job_materialized(self) -> bool:
+        return cast(_TieringTransferJobLike, self.job).is_materialized()
 
     def transferred_blocks(self) -> int | None:
         results = [r for r in self.batch_results.values() if r is not None]
-        if not results:
-            if self.job.is_promotion and self.is_materialized:
-                return 0  # all keys in primary already.
-            return None
-        return sum(r.transferred_blocks for r in results)
+        if results:
+            return sum(r.transferred_blocks for r in results)
+        if self.job.is_promotion and self.is_job_materialized:
+            return 0
+        return None
 
     def successful_keys(self) -> list[OffloadKey] | None:
         keys = [
@@ -230,7 +234,6 @@ class FileSystemTierManager(SecondaryTierManager):
             self._block_size,
             self._use_o_direct,
         )
-        assert num_transferred is not None
         self._job_records[job_id].batch_results[batch_id] = _BatchResult(
             transferred_blocks=num_transferred,
             successful_keys=keys,
@@ -238,7 +241,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
     def _load_task(
         self,
-        job_id: int,
+        job_id: JobId,
         batch_id: int,
         paths: list[str],
         offsets: list[int],
@@ -322,7 +325,6 @@ class FileSystemTierManager(SecondaryTierManager):
                 logger.debug("Failed to materialize job %s: %s", job.job_id, exc)
                 return None
 
-        self._job_records[job.job_id].is_materialized = True
         if len(job.keys) == 0:
             return []
         return self._make_batches(job, n_batches)
