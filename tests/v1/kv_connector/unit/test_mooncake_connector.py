@@ -4311,17 +4311,12 @@ async def test_send_kv_to_decode_bounds_admission_and_rechecks_expiry():
 async def test_orphan_pull_placeholder_is_reclaimed(monkeypatch):
     """A decoder-created placeholder expires instead of living forever."""
     monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "0")
-    with mooncake_register_worker(
-        _make_test_kv_cache_config(), kv_role="kv_producer"
-    ) as (worker, _):
+    config, caches = _single_layer_cache()
+    with mooncake_register_worker(config, kv_role="kv_producer") as (worker, _):
         try:
-            worker.kv_caches_base_addr = [0x1000]
-            worker.block_len_per_layer = [256]
-            worker.kv_block_len_per_layer = [256]
-            worker.registered_layer_names = ["model.layers.0.self_attn"]
-            worker.registered_layer_indices = [0]
+            worker.register_kv_caches(caches)
             meta = _xfer_meta(
-                [_region(0x2000, row_offset=-1, layer_name="model.layers.0.self_attn")],
+                worker.registered_regions,
                 {"d-req": ("xfer-orphan", [[1]])},
             )
             sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
@@ -4341,17 +4336,12 @@ async def test_orphan_pull_placeholder_is_reclaimed(monkeypatch):
 async def test_pull_wait_wakes_on_dropped_transfer(monkeypatch):
     """Dropping a transfer answers the waiting decoder instead of stranding it."""
     monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "30")
-    with mooncake_register_worker(
-        _make_test_kv_cache_config(), kv_role="kv_producer"
-    ) as (worker, _):
+    config, caches = _single_layer_cache()
+    with mooncake_register_worker(config, kv_role="kv_producer") as (worker, _):
         try:
-            worker.kv_caches_base_addr = [0x1000]
-            worker.block_len_per_layer = [256]
-            worker.kv_block_len_per_layer = [256]
-            worker.registered_layer_names = ["model.layers.0.self_attn"]
-            worker.registered_layer_indices = [0]
+            worker.register_kv_caches(caches)
             meta = _xfer_meta(
-                [_region(0x2000, row_offset=-1, layer_name="model.layers.0.self_attn")],
+                worker.registered_regions,
                 {"d-req": ("xfer-abort", [[1]])},
             )
             sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())

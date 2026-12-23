@@ -418,31 +418,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             )
         await self._handle_pull_request(identity, sock, message)
 
-    def _cached_local_transfer_regions(
-        self,
-    ) -> tuple[list[TransferRegion], str | None]:
-        """Expand the registered regions once per layout id."""
-        if self._local_regions_layout_id != self._kv_layout_id:
-            self._local_regions_cache = self._build_local_transfer_regions()
-            self._local_regions_layout_id = self._kv_layout_id
-        assert self._local_regions_cache is not None
-        return self._local_regions_cache
-
-    async def _wait_for_blocks(
-        self, d_req_id: ReqId, send_meta: SendBlockMeta
-    ) -> tuple[ReqId, SendBlockMeta]:
-        """Wait for the prefiller's blocks, or for the request being dropped."""
-        wait_tasks = {
-            asyncio.create_task(send_meta.ready.wait()),
-            asyncio.create_task(send_meta.aborted.wait()),
-        }
-        try:
-            await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            for task in wait_tasks:
-                task.cancel()
-        return d_req_id, send_meta
-
     def _admit_pull_transfer(
         self, send_meta: SendBlockMeta, readers_key: ReaderKey
     ) -> tuple[list[list[int]] | None, str | None]:
