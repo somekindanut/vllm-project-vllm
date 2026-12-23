@@ -269,6 +269,18 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+    ) -> bool:
+        # XTML closes the last message before optionally opening an assistant turn.
+        # https://huggingface.co/moonshotai/Kimi-K3/blob/0352df43ab9ad7b90c37b473adbcdda2d4a7a66b/encoding_k3.py#L652-L706
+        # https://huggingface.co/moonshotai/Kimi-K3/blob/0352df43ab9ad7b90c37b473adbcdda2d4a7a66b/encoding_k3.py#L754-L756
+        # https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/c51ef0766d2cef8b78c972f97710245f9866c939/encoding_k3.py#L640-L692
+        # https://huggingface.co/moonshotai/Kimi-K3.1-Pro/blob/c51ef0766d2cef8b78c972f97710245f9866c939/encoding_k3.py#L735-L737
+        return False
+
     def _apply_chat_template(
         self,
         conversation: list[ConversationMessage],

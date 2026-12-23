@@ -122,7 +122,8 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> bool:
-        # Native encoding always starts a new model turn.
+        # The agent turn is implicit and needs no generation prompt.
+        # https://github.com/PrimeIntellect-ai/renderers/blob/61ce06fe60b9ebd73b5d65190369e5db09e39eb8/renderers/intellect4.py#L29-L33
         return False
 
     def _render(

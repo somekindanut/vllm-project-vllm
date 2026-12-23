@@ -264,7 +264,8 @@ class OnlineRenderer:
         chat_params: ChatParams | None = None,
     ) -> str:
         """Use the last message's role only when the renderer continues it."""
-        # Harmony always starts a new assistant turn without a chat template.
+        # vLLM explicitly requests the next assistant turn from Harmony.
+        # https://github.com/openai/harmony/blob/abd677f7ac962629c808197caa1feb9e3e95d2b0/docs/python.md#L150-L153
         if request is None or not request.messages or self.use_harmony:
             return response_role
         if chat_params is None:

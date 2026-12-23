@@ -9,6 +9,7 @@ from .hf import HfRenderer
 if TYPE_CHECKING:
     from vllm.entrypoints.chat_utils import ChatTemplateContentFormat
 
+    from .chat_utils import ChatCompletionMessageParam
     from .params import ChatParams
 
 
@@ -18,6 +19,28 @@ class HYV4Renderer(HfRenderer):
     The VL template renders only text parts, but the AST-based content-format
     detection picks `openai` for it, which would drop image placeholders.
     """
+
+    @override
+    def continues_chat_message(
+        self,
+        messages: list["ChatCompletionMessageParam"],
+        params: "ChatParams",
+    ) -> bool:
+        if params.chat_template is not None:
+            return super().continues_chat_message(messages, params)
+        if params.continue_final_message:
+            return True
+        # The default template also omits hy_end for assistant prefill and retry.
+        # https://huggingface.co/tencent/Hy4/blob/d5189e504c89ca3bcf58a2d1b58e5a9f2ecdbe3d/chat_template.jinja#L327-L330
+        kwargs = params.chat_template_kwargs
+        return (
+            bool(messages)
+            and messages[-1]["role"] == "assistant"
+            and (
+                bool(kwargs.get("raw_last_assistant"))
+                or kwargs.get("fallback_strategy") == "reasoning_toolcall_retry"
+            )
+        )
 
     @override
     def _resolve_content_format(

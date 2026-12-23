@@ -757,6 +757,21 @@ class CohereRenderer(BaseHfRenderer[HfTokenizer]):
         # adapter on every request.
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+    ) -> bool:
+        # Melody gives template_id precedence over the server's custom template.
+        # https://github.com/cohere-ai/melody/blob/73fee8d3efe840e07152ae920fa8779404dbafcf/src/templating/lib.rs#L378-L387
+        # https://github.com/cohere-ai/melody/blob/73fee8d3efe840e07152ae920fa8779404dbafcf/src/templating/lib.rs#L476-L485
+        if params.chat_template and not params.chat_template_kwargs.get("template_id"):
+            return super().continues_chat_message(messages, params)
+        # Built-in CMD3 and CMD4 templates close each turn before generation.
+        # https://github.com/cohere-ai/melody/blob/73fee8d3efe840e07152ae920fa8779404dbafcf/gen/templates/jinja/cmd3-v1.jinja#L261-L307
+        # https://github.com/cohere-ai/melody/blob/73fee8d3efe840e07152ae920fa8779404dbafcf/gen/templates/jinja/cmd4-v1.jinja#L210-L252
+        return False
+
     def _render(self, fmt: str, config_dict: dict[str, Any]) -> str:
         if fmt == "cmd3":
             return self._melody.render_cmd3(config_dict)

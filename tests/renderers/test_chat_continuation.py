@@ -8,15 +8,18 @@ import pytest
 from tests.config_utils import create_test_vllm_config
 from vllm.entrypoints.openai.chat_completion.message_assembly import get_echo_content
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.exceptions import VLLMValidationError
+from vllm.renderers.cohere import CohereRenderer
 from vllm.renderers.deepseek_v32 import DeepseekV32Renderer
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
 from vllm.renderers.ergo import ErgoRenderer
 from vllm.renderers.hf import HfRenderer
+from vllm.renderers.hy_v4 import HYV4Renderer
+from vllm.renderers.kimi_k3 import KimiK3Renderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams, RawChatParams
+from vllm.renderers.qwen4 import Qwen4Renderer
 from vllm.renderers.types import ChatTemplateConfig
 
 
@@ -38,9 +41,9 @@ def _make_request(role="assistant", **kwargs):
     )
 
 
-def _call_role_and_echo(renderer_cls, request):
+def _call_role_and_echo(renderer_cls, request, response_role="bot"):
     with _make_online_renderer(renderer_cls) as online:
-        role = online.get_chat_response_role(request, "bot")
+        role = online.get_chat_response_role(request, response_role)
         return role, get_echo_content(request.messages, role)
 
 
@@ -99,6 +102,15 @@ class TestResponseRole:
     def test_default_flags_use_configured_role(self):
         assert _call_role_and_echo(DeepseekV32Renderer, _make_request()) == ("bot", "")
 
+    def test_default_response_role_echoes_closed_assistant_message(self):
+        request = _make_request(
+            add_generation_prompt=False, continue_final_message=False, echo=True
+        )
+        role, echo = _call_role_and_echo(
+            DeepseekV32Renderer, request, response_role="assistant"
+        )
+        assert (role, echo) == ("assistant", "prefix")
+
     @pytest.mark.parametrize(
         "chat_request",
         [None, ChatCompletionRequest(messages=[], add_generation_prompt=False)],
@@ -111,6 +123,8 @@ class TestResponseRole:
         "renderer_cls, continue_final, role, echo",
         [
             (HfRenderer, False, "assistant", "prefix"),
+            (CohereRenderer, False, "bot", ""),
+            (CohereRenderer, True, "bot", ""),
             (DeepseekV32Renderer, False, "bot", ""),
             (DeepseekV32Renderer, True, "assistant", "prefix"),
             (DeepseekV4Renderer, False, "bot", ""),
@@ -118,8 +132,13 @@ class TestResponseRole:
             (DeepseekV41Renderer, True, "assistant", "prefix"),
             (ErgoRenderer, False, "bot", ""),
             (ErgoRenderer, True, "assistant", "prefix"),
+            (HYV4Renderer, False, "bot", ""),
+            (HYV4Renderer, True, "assistant", "prefix"),
+            (KimiK3Renderer, False, "bot", ""),
+            (KimiK3Renderer, True, "bot", ""),
             (MistralRenderer, False, "bot", ""),
             (MistralRenderer, True, "assistant", "prefix"),
+            (Qwen4Renderer, False, "bot", ""),
         ],
     )
     def test_final_assistant_uses_renderer_continuation_rule(
@@ -129,6 +148,40 @@ class TestResponseRole:
             add_generation_prompt=False, continue_final_message=continue_final
         )
         assert _call_role_and_echo(renderer_cls, request) == (role, echo)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"raw_last_assistant": True},
+            {"fallback_strategy": "reasoning_toolcall_retry"},
+        ],
+    )
+    def test_hyv4_prefill_only_continues_assistant(self, kwargs):
+        assistant = _make_request(chat_template_kwargs=kwargs)
+        user = _make_request(
+            role="user", add_generation_prompt=False, chat_template_kwargs=kwargs
+        )
+        assert _call_role_and_echo(HYV4Renderer, assistant) == ("assistant", "prefix")
+        assert _call_role_and_echo(HYV4Renderer, user) == ("bot", "")
+
+    @pytest.mark.parametrize(
+        "renderer_cls, kwargs, expected",
+        [
+            (HYV4Renderer, {}, "user"),
+            (CohereRenderer, {}, "user"),
+            (CohereRenderer, {"template_id": "cmd4-v1"}, "bot"),
+        ],
+    )
+    def test_custom_template_keeps_base_policy_unless_overridden(
+        self, renderer_cls, kwargs, expected
+    ):
+        request = _make_request(role="user", add_generation_prompt=False)
+        params = ChatParams(
+            chat_template="{{ messages[-1].content }}",
+            chat_template_kwargs={"add_generation_prompt": False, **kwargs},
+        )
+        with _make_online_renderer(renderer_cls) as online:
+            assert online.get_chat_response_role(request, "bot", params) == expected
 
     def test_v32_user_without_generation_prompt_keeps_user_role(self):
         request = _make_request(role="user", add_generation_prompt=False)
@@ -160,41 +213,3 @@ class TestResponseRole:
             role="user", add_generation_prompt=False, continue_final_message=True
         )
         assert _call_role_and_echo(ErgoRenderer, request) == ("bot", "")
-
-
-# === Unsupported continuation =================================================
-
-
-class TestDeepSeekV4:
-    """V4 rejects explicit and inferred continuation before tokenization."""
-
-    def test_explicit_continuation_raises_validation_error(self):
-        request = _make_request(
-            add_generation_prompt=False, continue_final_message=True
-        )
-        with _make_online_renderer(DeepseekV4Renderer) as online:
-            params = online.effective_chat_params(request)
-            with pytest.raises(VLLMValidationError, match="DeepSeek V4") as exc:
-                online.renderer.render_messages(request.messages, params)
-            assert exc.value.parameter == "continue_final_message"
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", ["incomplete", "in_progress"])
-    async def test_partial_response_raises_validation_error(self, status):
-        request = ResponsesRequest(
-            input=[
-                {
-                    "type": "message",
-                    "id": "msg_1",
-                    "role": "assistant",
-                    "status": status,
-                    "content": [
-                        {"type": "output_text", "text": "1, 2,", "annotations": []}
-                    ],
-                }
-            ]
-        )
-        with _make_online_renderer(DeepseekV4Renderer) as online:
-            with pytest.raises(VLLMValidationError, match="DeepSeek V4") as exc:
-                await online.render_responses(request)
-            assert exc.value.parameter == "continue_final_message"

@@ -99,6 +99,29 @@ async def test_derender_chat_roundtrip(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server",
+    [["--tokenizer-mode", mode] for mode in ("cohere", "hy_v4", "kimi_k3", "qwen4")],
+    indirect=True,
+)
+async def test_derender_closed_user_message_keeps_assistant_role(client):
+    response = await client.post(
+        "/v1/chat/completions/derender",
+        json={
+            "model": MODEL_NAME,
+            "chat_request": {
+                "model": MODEL_NAME,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "add_generation_prompt": False,
+            },
+            "generate_response": _make_generate_response([1234]),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["role"] == "assistant"
+
+
+@pytest.mark.asyncio
 async def test_derender_chat_passes_stop_reason_through(client):
     """The coupled server reports the stop string or token id that ended
     generation; derender must carry the generate value through unchanged."""

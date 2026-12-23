@@ -89,6 +89,9 @@ class MistralRenderer(BaseHfRenderer[MistralTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> bool:
+        # Mistral Common marks the final assistant as a prefix to omit EOS.
+        # https://github.com/mistralai/mistral-common/blob/4d2914305baa80db060b6d294b3799363c1f8341/src/mistral_common/protocol/instruct/request.py#L28-L38
+        # https://github.com/mistralai/mistral-common/blob/4d2914305baa80db060b6d294b3799363c1f8341/src/mistral_common/tokens/tokenizers/instruct.py#L716-L718
         return params.continue_final_message
 
     def _detokenize_prompt(self, prompt: TokensPrompt) -> TokensPrompt:

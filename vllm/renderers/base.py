@@ -797,6 +797,10 @@ class BaseRenderer(ABC, Generic[_T]):
         params: ChatParams,
     ) -> bool:
         """Whether the rendered prompt continues the last message's role."""
+        # For compatibility, infer role reuse from the generation prompt flag.
+        # HF handles explicit continuation separately.
+        # https://github.com/huggingface/transformers/blob/fe275240f1d891e3411c1d688cfeb14dab5f3a6e/docs/source/en/chat_templating.md#L169-L175
+        # https://github.com/huggingface/transformers/blob/fe275240f1d891e3411c1d688cfeb14dab5f3a6e/src/transformers/utils/chat_template_utils.py#L871-L889
         return not params.add_generation_prompt
 
     @abstractmethod

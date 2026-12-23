@@ -233,6 +233,9 @@ class ErgoRenderer(BaseRenderer[ErgoTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> bool:
+        # vLLM omits the final <ctrl100> only when continuing an assistant turn.
+        # https://huggingface.co/Amazon-FMR/Ergo/blob/6c3135eb42c8ef2ae46eb693e1a503f57432ff26/chat_template.jinja#L59-L79
+        # https://huggingface.co/Amazon-FMR/Ergo/blob/6c3135eb42c8ef2ae46eb693e1a503f57432ff26/chat_template.jinja#L114-L119
         return _continues_assistant(messages, params.continue_final_message)
 
     def _render(

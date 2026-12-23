@@ -141,9 +141,14 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> bool:
+        # Both templates close assistant turns. Only the vLLM Inkling2 encoder
+        # can leave a plain-text assistant prefix open.
+        # https://huggingface.co/thinkingmachines/Inkling/blob/828496eeae4c243ff1a22f7f28ff83694f2f7bc9/chat_template.jinja#L117-L129
+        # https://huggingface.co/thinkingmachines/Inkling-2-Small/blob/885d78bfca61a7e9a498e33cfa7ad35850533b8c/chat_template.jinja#L124-L129
         return (
             self._is_inkling2
             and params.continue_final_message
+            and bool(messages)
             and continuation_prefix(messages[-1]) is not None
         )
 

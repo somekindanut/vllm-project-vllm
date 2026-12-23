@@ -37,6 +37,10 @@ class DeepseekV32Renderer(BaseHfRenderer[DeepseekV32Tokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> bool:
+        # Tool results close independently of the generation prompt.
+        # https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/a7e62ac04ecb2c0a54d736dc46601c5606cf10a6/encoding/encoding_dsv32.py#L209-L217
+        # vLLM omits the assistant EOS for explicit continuation.
+        # https://huggingface.co/deepseek-ai/DeepSeek-V3.2/blob/a7e62ac04ecb2c0a54d736dc46601c5606cf10a6/encoding/encoding_dsv32.py#L45-L47
         role = messages[-1]["role"] if messages else None
         if role == "tool":
             return False

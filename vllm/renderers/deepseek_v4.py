@@ -43,7 +43,8 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> bool:
-        # V4 always opens a new assistant turn.
+        # vLLM rejects V4 continuation despite upstream support for wo_eos.
+        # https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/encoding/encoding_dsv4.py#L350-L361
         return False
 
     def _apply_chat_template(self, *args, **kwargs):
@@ -135,6 +136,8 @@ class DeepseekV41Renderer(DeepseekV4Renderer):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> bool:
+        # vLLM maps assistant continuation to the V4.1 encoder's wo_eos branch.
+        # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/encoding/encoding.py#L697-L708
         return params.continue_final_message
 
     def _apply_chat_template(self, *args, **kwargs):

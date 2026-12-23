@@ -683,23 +683,24 @@ def render_inkling2_text(messages, **kwargs):
 
 class TestInkling2Rendering:
     @pytest.mark.parametrize(
-        "message, expected",
+        "messages, expected",
         [
-            ({"role": "assistant", "content": ""}, True),
-            ({"role": "assistant", "content": "prefix"}, True),
-            ({"role": "assistant", "content": "text", "reasoning": "plan"}, False),
-            ({"role": "user", "content": "question"}, False),
+            ([], False),
+            ([{"role": "assistant", "content": ""}], True),
+            ([{"role": "assistant", "content": "prefix"}], True),
+            ([{"role": "assistant", "content": "text", "reasoning": "plan"}], False),
+            ([{"role": "user", "content": "question"}], False),
         ],
     )
-    def test_continuation_matches_prefix(self, message, expected):
+    def test_continuation_matches_prefix(self, messages, expected):
         config = create_test_vllm_config()
         config.model_config.hf_config.model_type = "inkling2"
         renderer = InklingRenderer(config, FakeInkling2HfTokenizer())
         try:
             params = ChatParams(chat_template_kwargs={"continue_final_message": True})
-            assert renderer.continues_chat_message([message], params) is expected
+            assert renderer.continues_chat_message(messages, params) is expected
             params = ChatParams(chat_template_kwargs={"add_generation_prompt": False})
-            assert not renderer.continues_chat_message([message], params)
+            assert not renderer.continues_chat_message(messages, params)
         finally:
             renderer.shutdown()
 
