@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
@@ -10,8 +11,25 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, StoreTrigger
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
 ReqId = str
 CachedBlockIds = Callable[[BlockHash, list[int]], list[int] | None]
+
+
+def store_lag(vllm_config: "VllmConfig") -> int:
+    """How many steps old a step's data must be to copy without a fence.
+
+    The engine queue holds `max_concurrent_batches` steps: when it schedules
+    step K, it already received the output of step K - lag, so the forward that
+    wrote that step's data is done. A drafter runs after that output, so its KV
+    writes need one more step.
+    """
+    lag = vllm_config.max_concurrent_batches
+    if vllm_config.speculative_config is not None:
+        lag += 1
+    return lag
 
 
 @dataclass(slots=True)
@@ -65,6 +83,9 @@ class TransferJob:
     req_id: ReqId
     src_spec: LoadStoreSpec
     dst_spec: LoadStoreSpec
+    # Store only: the scheduler step that wrote the data this job copies, or
+    # `None` when the data was written outside this engine (a completed load).
+    record_step: int | None
     # Load only: completed before this step's forward pass.
     sync: bool = False
 
@@ -103,6 +124,9 @@ class OffloadingConnectorMetadata(KVConnectorMetadata):
     jobs_to_flush: set[int] | None = None
     # False until every worker reported ready under async_init.
     offloading_enabled: bool = True
+    # The engine step this metadata was built for, counting engine steps.
+    # 0 when the metadata was not built by a scheduler step.
+    current_step: int = 0
 
 
 @dataclass

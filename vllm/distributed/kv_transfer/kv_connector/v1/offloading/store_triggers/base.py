@@ -35,6 +35,9 @@ class StoreJobSink(Protocol):
     it.
     """
 
+    # The engine step this sink belongs to.
+    current_step: int
+
     def prepare_store(
         self,
         keys: Sequence[OffloadKey],
@@ -88,8 +91,15 @@ class StoreJobSink(Protocol):
         *,
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
+        record_step: int | None,
     ) -> None:
-        """Track the accepted keys and their positions in transfer order."""
+        """Track the accepted keys and their positions in transfer order.
+
+        `record_step` is the scheduler step that wrote the copied data, or
+        `None` when the data was written outside this engine (a completed
+        load). A guess there changes a fence, so it has no default.
+
+        """
         ...
 
 

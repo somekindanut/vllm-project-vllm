@@ -197,4 +197,5 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 ),
                 store_output.store_spec,
                 fenced_block_ids=source_blocks,
+                record_step=sink.current_step,
             )

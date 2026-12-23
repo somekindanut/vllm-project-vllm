@@ -11380,3 +11380,22 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
     [(_, job)] = jobs.items()
     assert isinstance(job.src_spec, GPULoadStoreSpec)
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+# ---------------------------------------------------------------------------
+# The step number of a store job
+# ---------------------------------------------------------------------------
+
+
+def test_every_engine_step_has_a_new_step_number(request_runner):
+    """Empty steps count too: a fence can keep the engine stepping."""
+    runner = request_runner(block_size=4, num_gpu_blocks=10, async_scheduling=False)
+
+    steps = []
+    for _ in range(3):
+        scheduler_output = runner.scheduler.schedule()
+        metadata = scheduler_output.kv_connector_metadata
+        assert isinstance(metadata, OffloadingConnectorMetadata)
+        steps.append(metadata.current_step)
+
+    assert steps == [1, 2, 3]

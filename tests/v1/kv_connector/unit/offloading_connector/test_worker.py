@@ -86,7 +86,11 @@ def _allocate_kv_caches(
     )
 
 
-def _single_rank_vllm_config(total_kv_heads: int):
+def _single_rank_vllm_config(
+    total_kv_heads: int,
+    max_concurrent_batches: int = 1,
+    speculative_config=None,
+):
     """A one-rank (TP=1) parallel config, as canonical mappings are derived
     from it."""
     vllm_config = MagicMock()
@@ -98,6 +102,8 @@ def _single_rank_vllm_config(total_kv_heads: int):
     parallel_config.world_size = 1
     parallel_config.rank = 0
     vllm_config.model_config.get_total_num_kv_heads.return_value = total_kv_heads
+    vllm_config.max_concurrent_batches = max_concurrent_batches
+    vllm_config.speculative_config = speculative_config
     return vllm_config
 
 
@@ -108,6 +114,8 @@ def _make_worker(
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,),
+    max_concurrent_batches: int = 1,
+    speculative_config=None,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -127,7 +135,9 @@ def _make_worker(
 
     worker = OffloadingConnectorWorker(
         spec=spec,
-        vllm_config=_single_rank_vllm_config(NUM_KV_HEADS),
+        vllm_config=_single_rank_vllm_config(
+            NUM_KV_HEADS, max_concurrent_batches, speculative_config
+        ),
         kv_cache_config=kv_cache_config,
     )
     worker.worker = MagicMock()
@@ -150,6 +160,8 @@ def _store_metadata(
     src_block_id: int = 0,
     dst_spec: LoadStoreSpec | None = None,
     jobs_to_flush: set[int] | None = None,
+    record_step: int | None = None,
+    step: int = 0,
 ) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={},
@@ -160,13 +172,17 @@ def _store_metadata(
                     [src_block_id], group_sizes=(1,), block_indices=(0,)
                 ),
                 dst_spec=dst_spec if dst_spec is not None else LoadStoreSpec(),
+                record_step=record_step,
             )
         },
         jobs_to_flush=jobs_to_flush,
+        current_step=step,
     )
 
 
-def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetadata:
+def _load_metadata(
+    job_id: int, sync: bool = False, step: int = 0
+) -> OffloadingConnectorMetadata:
     return OffloadingConnectorMetadata(
         load_jobs={
             job_id: TransferJob(
@@ -174,14 +190,18 @@ def _load_metadata(job_id: int, sync: bool = False) -> OffloadingConnectorMetada
                 src_spec=LoadStoreSpec(),
                 dst_spec=GPULoadStoreSpec([0], group_sizes=(1,), block_indices=(0,)),
                 sync=sync,
+                record_step=None,
             )
         },
         store_jobs={},
+        current_step=step,
     )
 
 
-def _empty_metadata() -> OffloadingConnectorMetadata:
-    return OffloadingConnectorMetadata(load_jobs={}, store_jobs={})
+def _empty_metadata(step: int = 0, jobs_to_flush: set[int] | None = None):
+    return OffloadingConnectorMetadata(
+        load_jobs={}, store_jobs={}, jobs_to_flush=jobs_to_flush, current_step=step
+    )
 
 
 def _offloading_config(rank: int = 0) -> OffloadingConfig:
@@ -1126,7 +1146,7 @@ def test_flushed_loads_are_fenced_before_current_stores(
     worker, _ = _make_worker(_kv_cache_config(1))
     events: list[tuple[str, object]] = []
     assert worker.worker is not None
-    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
         events.append(("submit", job_id)) or True
     )
     worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
@@ -1158,7 +1178,7 @@ def test_preemption_stores_submit_in_handle_preemptions(
     )
     events: list[tuple[str, object]] = []
     assert worker.worker is not None
-    worker.worker.submit_store.side_effect = lambda job_id, *_: (
+    worker.worker.submit_store.side_effect = lambda job_id, *_, **__: (
         events.append(("submit_store", job_id)) or True
     )
     worker.worker.make_compute_wait.side_effect = lambda job_ids: events.append(
@@ -1391,3 +1411,48 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+# ---------------------------------------------------------------------------
+# Store ordering: when a store copy may skip the compute stream
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "lag,record_step,step,skips",
+    [
+        # The step that built the job: the copy must wait for that forward.
+        (1, 5, 5, False),
+        # The engine already consumed step 4's output when it scheduled step 5.
+        (1, 4, 5, True),
+        (2, 4, 5, False),
+        (2, 3, 5, True),
+        # A chunk that a completed load brought in was written by no step.
+        (2, None, 5, True),
+    ],
+)
+def test_store_skips_the_compute_wait_once_the_lag_passed(
+    lag: int, record_step: int | None, step: int, skips: bool
+):
+    worker, _ = _make_worker(_kv_cache_config(1), max_concurrent_batches=lag)
+
+    worker.prepare_store_kv(_store_metadata(21, record_step=record_step, step=step))
+    worker.start_kv_transfers(_empty_metadata(step))
+
+    assert worker.worker is not None
+    worker.worker.submit_store.assert_called_once()
+    assert worker.worker.submit_store.call_args.kwargs["wait_for_compute"] is not skips
+
+
+def test_a_drafter_adds_a_step_of_lag():
+    """The drafter of step K - N runs after the output the engine waited for."""
+    worker, _ = _make_worker(
+        _kv_cache_config(1), max_concurrent_batches=1, speculative_config=MagicMock()
+    )
+    assert worker._store_lag == 2
+
+    worker.prepare_store_kv(_store_metadata(22, record_step=4, step=5))
+    worker.start_kv_transfers(_empty_metadata(5))
+
+    assert worker.worker is not None
+    assert worker.worker.submit_store.call_args.kwargs["wait_for_compute"] is True

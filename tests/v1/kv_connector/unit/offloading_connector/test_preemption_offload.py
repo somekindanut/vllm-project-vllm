@@ -988,6 +988,8 @@ def test_preemption_split_interleaved_chunks(request_runner):
     emitted: list[tuple[list[tuple[OffloadKey, int]], list[int], list[int]]] = []
 
     class _RecordingSink:
+        current_step = 0
+
         def add_job(self, req_id, positions, src_spec, dst_spec, **_):
             assert isinstance(src_spec, GPULoadStoreSpec)
             assert isinstance(dst_spec, CPULoadStoreSpec)
