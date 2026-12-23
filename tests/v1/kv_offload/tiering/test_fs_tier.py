@@ -156,7 +156,8 @@ def fs_tier(tmp_path, request):
 
 
 @pytest.fixture
-def fs_tier_with_events(tmp_path):
+def fs_tier_with_events(tmp_path, request):
+    n_read_threads, n_write_threads = getattr(request, "param", (4, 4))
     tensor = page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
     mock_view = memoryview(tensor.numpy())
     tier = FileSystemTierManager(
@@ -164,8 +165,8 @@ def fs_tier_with_events(tmp_path):
         parent_ctx=_parent_ctx(mock_view),
         tier_type="fs",
         root_dir=str(tmp_path),
-        n_read_threads=4,
-        n_write_threads=4,
+        n_read_threads=n_read_threads,
+        n_write_threads=n_write_threads,
         enable_kv_events=True,
         locality=Locality.LOCAL,
     )
@@ -1136,11 +1137,14 @@ def test_load_job_emits_no_event(fs_tier_with_events):
     assert list(tier.take_events()) == []
 
 
-def test_mixed_job_results_emit_event_only_for_successful_job(
+@pytest.mark.parametrize("fs_tier_with_events", [(0, 3)], indirect=True)
+def test_mixed_job_results_emit_events_for_jobs_with_successful_keys(
     fs_tier_with_events, monkeypatch
 ):
-    """With a failed and a successful store job in flight, exactly one event
-    is emitted and its keys belong to the successful job."""
+    """With three store jobs, a successful job, a partially successful job,
+    and a failed job, in flight, jobs with at least one successful key must
+    emit an event.
+    """
     import vllm.v1.kv_offload.tiering.fs.manager as mgr_mod
 
     tier = fs_tier_with_events
@@ -1154,40 +1158,27 @@ def test_mixed_job_results_emit_event_only_for_successful_job(
 
     monkeypatch.setattr(mgr_mod, "batch_store_block", flaky_batch_store_block)
 
-    tier.submit_store(make_job(1, [key(1)], [0]))
-    tier.submit_store(make_job(2, [key(2)], [1]))
+    # With batching, each key is its own batch.
+    tier.submit_store(
+        make_job(1, [key(1), key(2)], [0, 1], req_context=ReqContext(req_id="store-1"))
+    )
+    tier.submit_store(
+        make_job(2, [key(3), key(4)], [2, 3], req_context=ReqContext(req_id="store-2"))
+    )
+    tier.submit_store(
+        make_job(3, [key(1)], [4], req_context=ReqContext(req_id="store-3"))
+    )
     results = drain(tier)
-    assert len(results) == 2
+    assert len(results) == 3
     by_id = {r.job_id: r for r in results}
-    assert not by_id[1].success
+    assert not (by_id[1].success or by_id[3].success)
     assert by_id[2].success
 
     events = list(tier.take_events())
-    assert len(events) == 1
-    assert events[0].keys == [key(2)]
-
-
-def test_partially_failed_store_emits_no_event(fs_tier_with_events, monkeypatch):
-    """A store job with any failed block emits no event for the whole job."""
-    import vllm.v1.kv_offload.tiering.fs.manager as mgr_mod
-
-    tier = fs_tier_with_events
-    failing_path = tier.file_mapper.get_file_name(key(2))
-    original_batch_store_block = mgr_mod.batch_store_block
-
-    def flaky_batch_store_block(paths, *args, **kwargs):
-        if failing_path in paths:
-            raise OSError("injected store failure")
-        return original_batch_store_block(paths, *args, **kwargs)
-
-    monkeypatch.setattr(mgr_mod, "batch_store_block", flaky_batch_store_block)
-
-    tier.submit_store(make_job(1, [key(1), key(2)], [0, 1]))
-    results = drain(tier)
-    assert len(results) == 1
-    assert not results[0].success
-    assert list(tier.take_events()) == []
-    assert tier._job_records == {}
+    assert len(events) == 2
+    expected = {"store-1": [key(2)], "store-2": [key(3), key(4)]}
+    for event in events:
+        assert sorted(event.keys) == expected[event.req_id]
 
 
 def test_events_disabled_by_default(fs_tier):

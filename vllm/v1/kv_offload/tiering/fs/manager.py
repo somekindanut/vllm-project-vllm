@@ -279,7 +279,8 @@ class FileSystemTierManager(SecondaryTierManager):
         """Given a TransferJob, and an n_batches hint, split the job into
         at most n_batches tasks.
         """
-        assert len(job.keys) != 0
+        if len(job.keys) == 0:
+            return []
         record = self._job_records[job.job_id]
         keys = list(job.keys)
         paths = [self.file_mapper.get_file_name(key) for key in keys]
@@ -316,18 +317,14 @@ class FileSystemTierManager(SecondaryTierManager):
         """Given a TransferJob and a n_batches hint, First attempt to materialize
         the job. If materialization is successful, split the job into at most
         n_batches tasks."""
-        if job.is_promotion:
-            try:
-                if not self._materialize_under_lock(job):
-                    return []
-            except Exception as exc:
-                self._job_errors[job.job_id] = exc
-                logger.debug("Failed to materialize job %s: %s", job.job_id, exc)
-                return None
-
-        if len(job.keys) == 0:
-            return []
-        return self._make_batches(job, n_batches)
+        try:
+            if job.is_promotion and not self._materialize_under_lock(job):
+                return []
+            return self._make_batches(job, n_batches)
+        except Exception as exc:
+            self._job_errors[job.job_id] = exc
+            logger.debug("Failed to materialize job %s: %s", job.job_id, exc)
+            return None
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
@@ -369,10 +366,9 @@ class FileSystemTierManager(SecondaryTierManager):
             ) is not None:
                 # Successful store makes previously absent keys known-present.
                 self._lookup_manager.mark_present(success_keys)
-                if finished.success:
-                    self._add_stored_event(
-                        success_keys, record.job.positions, record.job.req_context
-                    )
+                self._add_stored_event(
+                    success_keys, record.job.positions, record.job.req_context
+                )
 
             successful_keys = None
             if (
