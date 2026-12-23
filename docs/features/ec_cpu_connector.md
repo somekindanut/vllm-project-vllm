@@ -32,8 +32,26 @@ vllm serve <model> --ec-transfer-config '{
 - The tier is one mmap region (`/dev/shm/vllm_ec_{instance_id}_dp{dp_rank}.mmap`) shared by every TP/PCP worker of the instance; only TP rank 0 / PCP rank 0 writes on save, since all ranks hold identical encoder output.
 - Entries are keyed by `mm_hash`; `EmbeddingCache` evicts ready+unpinned entries FIFO when space is needed.
 - The runner cache and CPU tier can evict independently. When a scheduled chunk uses a runner-cached output that is missing from the CPU tier, the producer saves the existing tensor again without rerunning the encoder. The scheduler pins the step's CPU loads before reserving blocks for these saves. If no blocks are available, the existing missing-entry behavior still applies.
+- If the GPU evicts an embedding while its local CPU save is in flight, the scheduler can process tokens before the image. It retries the image on subsequent steps and reloads the embedding once the worker reports completion. A missing or invalidated CPU entry still allows local encoding.
 - Each batched save/load runs on a pooled CUDA stream; completion is reported to the scheduler once the transfer's end event fires (`ECCPUWorker.build_connector_worker_meta` → `ECCPUScheduler.update_connector_output`), which marks saved entries ready and unpins loaded ones.
 - The region is unlinked from `/dev/shm` in `shutdown()`.
+
+### UUID image reuse with metadata-only processor caching
+
+Aggregated Python serving can keep image layout metadata in the renderer and store encoder outputs in the CPU tier. For Qwen3-VL and models that use its image processor, select `metadata_only` to bound the renderer's metadata cache with `--mm-processor-cache-gb`. The first request preprocesses the image and keeps its pixel tensor for that request.
+
+```bash
+vllm serve Qwen/Qwen3-VL-2B-Instruct \
+  --mm-processor-cache-type metadata_only \
+  --mm-processor-cache-gb 0.25 \
+  --ec-transfer-config '{
+    "ec_connector": "ECCPUConnector",
+    "ec_role": "ec_both",
+    "ec_connector_extra_config": {"ec_cpu_bytes": 1073741824}
+  }'
+```
+
+Give the image a stable UUID on its first request. On a later [UUID-only request](multimodal_inputs.md#cached-inputs), the renderer uses the cached grid to lay out the image tokens in the new prompt. The engine reuses visual prefix KV when available and otherwise loads the cached embedding. Reuse is local to the serving replica. If the descriptor is missing or the engine needs an embedding that is unavailable, the Python HTTP API returns a retryable error asking for the image. Processed pixels are available during that retry for a fresh encode.
 
 ## Usage With P2P NIXL
 

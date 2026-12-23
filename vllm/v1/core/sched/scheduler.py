@@ -18,6 +18,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorBase,
     ECConnectorMetadata,
     ECConnectorRole,
+    ECLookupResult,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
@@ -296,9 +297,8 @@ class Scheduler(SchedulerInterface):
         # the output of the step that loaded them is processed.
         self._sync_kv_load_blocks: dict[str, tuple[list[int], ...]] = {}
 
-        # Grammar compilation failures to finish as per-request errors in
-        # update_from_output.
-        self.grammar_compile_error_reqs: dict[str, RequestError] = {}
+        # Structured per-request failures to finish in update_from_output.
+        self.request_errors: dict[str, RequestError] = {}
         self.encoder_cache_mismatch_reqs: set[str] = set()
         self._ec_metadata_resolver: PlaceholderMetadataResolver | None = None
 
@@ -2315,10 +2315,8 @@ class Scheduler(SchedulerInterface):
     def _reject_on_missing_encoder_input(self, request: Request, input_id: int) -> bool:
         """Fail a request whose item would be encoded here with no input.
 
-        A metadata-only item (the consumer side of EPD) can only be served from
-        the EC connector or from transferred KV. When neither covers it, such as
-        an EC miss or a KV consumer recomputing a failed load, scheduling a
-        local encode would hand the model no pixels and kill the engine core.
+        A metadata-only item needs a reusable embedding or KV. On a miss,
+        scheduling a local encode would hand the model no pixels.
         """
         mm_config = self.vllm_config.model_config.multimodal_config
         if (
@@ -2342,7 +2340,17 @@ class Scheduler(SchedulerInterface):
             input_id,
             feature.identifier,
         )
-        self.encoder_cache_mismatch_reqs.add(request.request_id)
+        if mm_config.use_metadata_only_cache and feature.is_metadata_only:
+            self.request_errors[request.request_id] = RequestError(
+                code="encoder_cache_miss",
+                message=(
+                    f"Cached embedding for image slot {input_id} is unavailable. "
+                    "Resend the request with the image data."
+                ),
+                retryable=True,
+            )
+        else:
+            self.encoder_cache_mismatch_reqs.add(request.request_id)
         return True
 
     def _allocate_encoder_inputs(
@@ -2583,25 +2591,26 @@ class Scheduler(SchedulerInterface):
 
             # Earlier allocations may evict a runner hit. If the connector
             # still needs to fetch it, retry admission on the next step.
-            needs_readmission = (
+            defer = (
                 i in cached_inputs
                 and self.ec_connector is not None
                 and self.ec_connector.requires_encoder_cache_readmission(request, i)
             )
-            load_from_connector = (
-                not needs_readmission
-                and self.ec_connector is not None
-                and self.ec_connector.has_cache_item(item_identifier)
-            )
+            load_from_connector = False
+            if self.ec_connector is not None and not defer:
+                result = self.ec_connector.lookup_cache_item(item_identifier)
+                load_from_connector = result is ECLookupResult.HIT
+                defer = result is ECLookupResult.HIT_PENDING
+
             # External loads need cache space but consume no encoder compute.
-            if needs_readmission or not self.encoder_cache_manager.can_allocate(
+            if defer or not self.encoder_cache_manager.can_allocate(
                 request,
                 i,
                 num_encoder_embeds if load_from_connector else encoder_compute_budget,
                 num_embeds_to_schedule,
                 pending_evictions=pending_evictions,
             ):
-                # The encoder cache is full or the encoder budget is exhausted.
+                # The input is pending or there is insufficient cache or compute.
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.
@@ -3041,8 +3050,8 @@ class Scheduler(SchedulerInterface):
         for request in continuing_reqs:
             self._enqueue_waiting_request(request)
 
-        request_errors = self.grammar_compile_error_reqs
-        self.grammar_compile_error_reqs = {}
+        request_errors = self.request_errors
+        self.request_errors = {}
         error_req_ids = set(request_errors)
         error_req_ids.update(self.encoder_cache_mismatch_reqs)
         self.encoder_cache_mismatch_reqs.clear()
@@ -4221,7 +4230,7 @@ class Scheduler(SchedulerInterface):
             if not struct_output_req or struct_output_req.grammar is None:
                 return False
             if isinstance(struct_output_req.grammar, Exception):
-                self.grammar_compile_error_reqs[request.request_id] = RequestError(
+                self.request_errors[request.request_id] = RequestError(
                     code="validation_error",
                     message=f"Invalid structured outputs: {struct_output_req.grammar}",
                 )
