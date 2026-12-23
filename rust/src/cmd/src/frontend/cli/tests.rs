@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::time::Duration;
 
 use expect_test::expect;
@@ -19,12 +20,13 @@ use vllm_text::backend::hf::{HfToken, ModelSource};
 use vllm_tracing::{LogFormatter, LogLevel};
 
 use super::{
-    ArgsJsonError, BenchCommand, Cli, Command, DtypeArg, FrontendConfig, ServeArgs,
+    ArgsJsonError, DtypeArg, FrontendCommand as Command, FrontendConfig, ServeArgs,
     SharedRuntimeArgs, parse_int_flag, parse_runtime_args_json,
 };
 
 use super::engine_core::LogStatsInterval;
 use super::mm_cache::MmProcessorCacheType;
+use crate::command;
 use crate::frontend::model_registry;
 
 /// Read `--args-json` as the frontend does, with the error as it prints.
@@ -32,7 +34,25 @@ fn read_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
     parse_runtime_args_json(value).map_err(|error| error.to_string())
 }
 
+/// A serving command, as the whole `vllm-rs` command line parses it.
+#[derive(Debug)]
+struct Cli {
+    command: Command,
+}
+
 impl Cli {
+    #[allow(irrefutable_let_patterns, reason = "the only command without `bench`")]
+    fn try_parse_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        let command::Command::Frontend(command) = command::Cli::try_parse_from(itr)?.command else {
+            panic!("expected a serving command");
+        };
+        Ok(Self { command })
+    }
+
     /// Read the `--args-json` of `vllm-rs frontend`.
     fn read_args_json(self) -> Result<SharedRuntimeArgs, ArgsJsonError> {
         let Command::Frontend(args) = self.command else {
@@ -118,26 +138,6 @@ fn remote_generation_rejects_unresolved_context_limit() {
 
     expect![["remote --max-model-len must be a positive token count, got `auto`"]]
         .assert_eq(&args.remote_max_model_len().unwrap_err().to_string());
-}
-
-#[test]
-fn bench_serve_args_parse_without_managed_engine_repartition() {
-    let cli = Cli::try_parse_from([
-        "vllm-rs",
-        "bench",
-        "serve",
-        "--backend",
-        "openai-chat",
-        "--request-rate",
-        "inf",
-    ])
-    .unwrap();
-
-    let Command::Bench(BenchCommand::Serve(args)) = cli.command else {
-        panic!("expected bench serve args");
-    };
-    assert_eq!(args.backend, vllm_bench::BackendKind::OpenaiChat);
-    assert!(args.request_rate.is_infinite());
 }
 
 /// `--dtype` takes vLLM's choices, including the `half` and `float` aliases.
@@ -929,7 +929,7 @@ fn serve_args_forward_log_level_to_managed_engine() {
         "debug",
     ])
     .unwrap();
-    assert_eq!(cli.log_level(), LogLevel::Debug);
+    assert_eq!(cli.command.log_level(), LogLevel::Debug);
 
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
@@ -968,7 +968,7 @@ fn serve_accepts_log_level_names_in_any_case() {
             ["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].into_iter().chain(case.iter().copied()),
         )
         .unwrap();
-        assert_eq!(cli.log_level(), expected, "{case:?}");
+        assert_eq!(cli.command.log_level(), expected, "{case:?}");
     }
 
     for case in [
@@ -1028,7 +1028,7 @@ fn serve_resolves_log_level_like_python() {
             ["vllm-rs", "serve", "Qwen/Qwen3-0.6B"].into_iter().chain(case.iter().copied()),
         )
         .unwrap();
-        assert_eq!(cli.log_level(), expected, "{case:?}");
+        assert_eq!(cli.command.log_level(), expected, "{case:?}");
 
         let Command::Serve(args) = cli.command else {
             panic!("expected serve args");
@@ -1087,7 +1087,7 @@ fn serve_logging_config_formatter() {
         "json",
     ])
     .unwrap();
-    assert_eq!(cli.log_formatter(), LogFormatter::Json);
+    assert_eq!(cli.command.log_formatter(), LogFormatter::Json);
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
@@ -1141,8 +1141,8 @@ fn frontend_takes_logging_config_flag() {
     };
 
     let cli = parse(r#"{"log_level":"DEBUG","formatter":"text"}"#).unwrap();
-    assert_eq!(cli.log_level(), LogLevel::Debug);
-    assert_eq!(cli.log_formatter(), LogFormatter::Text);
+    assert_eq!(cli.command.log_level(), LogLevel::Debug);
+    assert_eq!(cli.command.log_formatter(), LogFormatter::Text);
 
     // Python-only fields are accepted, not rejected.
     parse(
@@ -1151,7 +1151,7 @@ fn frontend_takes_logging_config_flag() {
     .unwrap();
 
     let cli = parse(r#"{"log_level":"DEBUG","formatter":"json"}"#).unwrap();
-    assert_eq!(cli.log_formatter(), LogFormatter::Json);
+    assert_eq!(cli.command.log_formatter(), LogFormatter::Json);
 
     let error = parse(r#"{"log_level":"DEBUG","formatter":"xml"}"#).unwrap_err();
     expect![[r#"
