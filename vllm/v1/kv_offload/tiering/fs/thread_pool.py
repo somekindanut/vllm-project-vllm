@@ -43,6 +43,7 @@ class JobState(Generic[_JobIdT]):
         "_success",
         "_start_time",
         "_finish_time",
+        "_exc",
         "_lock",
     )
 
@@ -54,21 +55,32 @@ class JobState(Generic[_JobIdT]):
         self._success = True
         self._start_time = inf
         self._finish_time = -inf
+        self._exc: Exception | None = None
         self._lock = threading.Lock()
 
     @property
     def job_id(self) -> _JobIdT:
         return self._job_id
 
+    def maybe_exception(self) -> Exception | None:
+        return self._exc
+
     def _is_job_completed(self) -> bool:
         return self._completed == self._n_tasks
 
-    def task_done(self, success: bool, start_time: float, finish_time: float) -> bool:
+    def task_done(
+        self,
+        success: bool,
+        start_time: float,
+        finish_time: float,
+        exc: Exception | None,
+    ) -> bool:
         """Returns if job completed and success flag."""
         assert finish_time >= start_time
         with self._lock:
             self._completed += 1
             self._success = self._success and success
+            self._exc = exc if self._exc is None else self._exc
             self._start_time = min(self._start_time, start_time)
             self._finish_time = max(self._finish_time, finish_time)
             return self._is_job_completed()
@@ -212,6 +224,8 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                 task, state = primary.popleft() if primary else secondary.popleft()
                 if self._work_pop_callback:
                     self._work_pop_callback(*self.num_pending_work())
+
+            task_exc: Exception | None = None
             try:
                 start_time = time.monotonic()
                 task()
@@ -220,14 +234,18 @@ class DualQueueThreadPool(Generic[_JobIdT]):
             except Exception as exc:
                 task_success = False
                 finish_time = time.monotonic()
-                logger.error(
-                    "Job %s block I/O failed: %s",
-                    state.job_id,
-                    exc,
-                )
+                task_exc = exc
 
-            if state.task_done(task_success, start_time, finish_time):
+            if state.task_done(task_success, start_time, finish_time, task_exc):
                 finished = state.as_finished_job()
+                if (exc := state.maybe_exception()) is not None:
+                    assert not finished.success
+                    logger.error(
+                        "Job %s block I/O failed: At least one task failed with %s",
+                        state.job_id,
+                        exc,
+                    )
+
                 with self._condition:
                     self._finished_q.append(finished)
                     self._inflight_jobs -= 1
