@@ -130,6 +130,25 @@ fn bench_serve_args_parse_without_managed_engine_repartition() {
     assert!(args.request_rate.is_infinite());
 }
 
+#[test]
+fn bench_serve_args_accept_python_underscore_flag_names() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "bench",
+        "serve",
+        "--result_filename",
+        "my_run.json",
+        "--num_prompts=5",
+    ])
+    .unwrap();
+
+    let Command::Bench(BenchCommand::Serve(args)) = cli.command else {
+        panic!("expected bench serve args");
+    };
+    assert_eq!(args.result_filename.as_deref(), Some("my_run.json"));
+    assert_eq!(args.num_prompts, 5);
+}
+
 /// `--dtype` takes vLLM's choices, including the `half` and `float` aliases.
 #[test]
 fn render_dtype_accepts_vllm_choices() {

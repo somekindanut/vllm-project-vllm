@@ -329,6 +329,16 @@ fn normalize_python_long_flag_name(arg: &str) -> Option<String> {
     name.contains('_').then(|| format!("--{}{tail}", name.replace('_', "-")))
 }
 
+/// Replace underscores in long flag names with dashes, like Python's parser.
+pub fn normalize_python_long_flag_names(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    args.into_iter()
+        .map(|arg| {
+            let normalized = arg.to_str().and_then(normalize_python_long_flag_name);
+            normalized.map_or(arg, Into::into)
+        })
+        .collect()
+}
+
 fn normalize_python_multi_char_alias(arg: &str) -> Option<String> {
     find_python_multi_char_alias(arg).map(|canonical| match arg.split_once('=') {
         Some((_, value)) => format!("{canonical}={value}"),
