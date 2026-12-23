@@ -42,7 +42,6 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
-    max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
@@ -345,6 +344,14 @@ class DeepseekV41IndexerBackend(DeepseekV4IndexerBackend):
     @staticmethod
     def get_name() -> str:
         return "DEEPSEEK_V41_INDEXER"
+
+    @staticmethod
+    def get_builder_cls() -> type["DeepseekV32IndexerMetadataBuilder"]:
+        from vllm.models.deepseek_v41.indexer_metadata import (
+            DeepseekV41IndexerMetadataBuilder,
+        )
+
+        return DeepseekV41IndexerMetadataBuilder
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
@@ -1016,23 +1023,15 @@ def _supports_native_decode(next_n: int) -> bool:
 
 def _use_flattening(vllm_config: VllmConfig) -> bool:
     speculative_config = vllm_config.speculative_config
-    num_spec = getattr(vllm_config, "num_speculative_tokens", None)
-    if num_spec is None and speculative_config is not None:
-        num_spec = getattr(speculative_config, "num_speculative_tokens", 0)
-    next_n = 1 + (num_spec or 0)
+    next_n = 1 + vllm_config.num_speculative_tokens
     return not _supports_native_decode(next_n) or (
         speculative_config is not None
-        and getattr(speculative_config, "enable_adaptive_verification", False)
+        and speculative_config.enable_adaptive_verification
         and (
             _supports_flattened_device_query_lens()
             or _supports_deepseek_v4_flattened_device_query_lens(vllm_config)
         )
     )
-
-
-def indexer_requires_uniform_decodes(vllm_config: VllmConfig) -> bool:
-    """Whether the indexer classifies decode requests by a uniform length."""
-    return not (_use_flattening(vllm_config) or _supports_varlen_paged_mqa_logits())
 
 
 def upload_shardq_indices(
@@ -1134,14 +1133,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         next_n = self.num_speculative_tokens + 1
-        # Match SWA/ShardQ's decode boundary, including drafter extra slots.
-        self.decode_threshold = max_decode_query_len(self.vllm_config)
+        self.decode_threshold = next_n
         self.reorder_batch_threshold = None
         self.use_flattening = _use_flattening(self.vllm_config)
         self.supports_varlen = _supports_varlen_paged_mqa_logits()
-        self.requires_uniform_decodes = indexer_requires_uniform_decodes(
-            self.vllm_config
-        )
         logger.info_once(
             "DSA indexer decode path: use_flattening=%s supports_varlen=%s "
             "(next_n=%d, use_fp4_cache=%s)",
@@ -1184,7 +1179,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
         self.arange_buffer = torch.arange(
             max(
-                scheduler_config.max_num_seqs * self.decode_threshold,
+                scheduler_config.max_num_seqs * next_n,
                 scheduler_config.max_num_batched_tokens,
             ),
             dtype=torch.int32,
@@ -1199,7 +1194,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # Only decode tokens are expanded: at most next_n per request. Allocated
         # after the memory profile, so it must not scale with the token budget.
         max_decode_tokens = min(
-            scheduler_config.max_num_seqs * self.decode_threshold,
+            scheduler_config.max_num_seqs * next_n,
             scheduler_config.max_num_batched_tokens,
         )
         self.expanded_block_table_buffer = torch.zeros(
@@ -1640,7 +1635,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
-                require_uniform=self.requires_uniform_decodes,
+                require_uniform=not (self.use_flattening or self.supports_varlen),
                 treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
             )
         )
@@ -1680,8 +1675,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
             positions = shardq_gather_indices = None
             if split is not None:
-                # Eligibility guarantees the indexer and ShardQ split agree.
-                assert num_decode_tokens == split.num_decode_tokens
+                # Tokens this builder counts as decodes stay in place there.
+                assert num_decode_tokens <= split.num_decode_tokens
                 # Every rank scores every decode token in place, then its own
                 # tokens compactly, in the order the token-sharded attention
                 # reads them.

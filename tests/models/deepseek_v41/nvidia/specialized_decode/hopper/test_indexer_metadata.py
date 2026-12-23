@@ -42,7 +42,7 @@ def test_shardq_prefill_skips_row_shard(monkeypatch) -> None:
     prefill = SimpleNamespace(shardq_gather_indices=torch.tensor([0, 1]))
     metadata = SimpleNamespace(prefill=prefill)
     monkeypatch.setattr(
-        hopper_metadata.DeepseekV32IndexerMetadataBuilder,
+        hopper_metadata.DeepseekV41IndexerMetadataBuilder,
         "build",
         lambda self, *args, **kwargs: metadata,
     )
@@ -56,7 +56,7 @@ def test_no_shardq_prefill_runs_row_shard(monkeypatch) -> None:
     prefill = DeepseekV32IndexerPrefillMetadata(chunks=[], max_prefill_seq_len=98304)
     metadata = SimpleNamespace(prefill=prefill, num_decodes=0, num_prefills=1)
     monkeypatch.setattr(
-        hopper_metadata.DeepseekV32IndexerMetadataBuilder,
+        hopper_metadata.DeepseekV41IndexerMetadataBuilder,
         "build",
         lambda self, *args, **kwargs: metadata,
     )

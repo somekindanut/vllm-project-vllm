@@ -240,12 +240,7 @@ def test_spec_decode_extra_slots_use_the_shared_decode_boundary(tp_rank):
     assert dsv41_shardq.build_dsv41_shardq(cm, config, CPU) is not None
 
 
-def test_indexer_uses_the_shared_decode_boundary(monkeypatch, tp_rank):
-    """The indexer builder must classify drafter extra-slot rows like ShardQ."""
-    from vllm.v1.attention.backend import max_decode_query_len
-    from vllm.v1.attention.backends.mla import indexer as indexer_mod
-    from vllm.v1.attention.backends.utils import split_decodes_and_prefills
-
+def _indexer_builder_config():
     config = _config(min_tokens=1024, topk=512, num_spec=1)
     config.speculative_config.enable_adaptive_verification = False
     config.num_speculative_tokens = 1
@@ -263,26 +258,53 @@ def test_indexer_uses_the_shared_decode_boundary(monkeypatch, tp_rank):
     config.model_config.hf_text_config.index_n_heads = 0
     config.model_config.hf_text_config.index_head_dim = 0
     config.compilation_config.static_forward_context = {}
+    return config
+
+
+def test_indexer_uses_the_shared_decode_boundary(monkeypatch, tp_rank):
+    """The shared builder keeps next_n; V4.1 aligns to max_decode_query_len."""
+    from vllm.models.deepseek_v41 import indexer_metadata as v41_indexer_mod
+    from vllm.v1.attention.backend import max_decode_query_len
+    from vllm.v1.attention.backends.mla import indexer as indexer_mod
+    from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+
+    config = _indexer_builder_config()
     monkeypatch.setattr(indexer_mod, "num_compute_units", lambda *args: 1)
     monkeypatch.setattr(
         indexer_mod, "use_fused_mqa_topk", lambda *args, **kwargs: False
     )
-    builder = indexer_mod.DeepseekV32IndexerMetadataBuilder(
+    shared = indexer_mod.DeepseekV32IndexerMetadataBuilder(
         kv_cache_spec=SimpleNamespace(tokens_per_state=1),
         layer_names=["indexer"],
         vllm_config=config,
         device=CPU,
         block_table_width=16,
     )
+    assert shared.decode_threshold == 1 + config.num_speculative_tokens == 2
+    assert shared.expanded_block_table_buffer.shape[0] == 16 * 2
+
+    v41 = v41_indexer_mod.DeepseekV41IndexerMetadataBuilder(
+        kv_cache_spec=SimpleNamespace(tokens_per_state=1),
+        layer_names=["indexer"],
+        vllm_config=config,
+        device=CPU,
+        block_table_width=16,
+    )
+    assert v41.decode_threshold == max_decode_query_len(config) == 3
+    assert v41.expanded_block_table_buffer.shape[0] == 16 * 3
+    assert (
+        indexer_mod.DeepseekV41IndexerBackend.get_builder_cls()
+        is v41_indexer_mod.DeepseekV41IndexerMetadataBuilder
+    )
+
     cm = _metadata([32768, 32768], [3, 4096])
     split = shardq.build_shardq_split(cm, config)
     assert split is not None
     assert split.num_decode_tokens == 3
-    assert builder.decode_threshold == max_decode_query_len(config) == 3
     assert split_decodes_and_prefills(
         cm,
-        decode_threshold=builder.decode_threshold,
-        require_uniform=builder.requires_uniform_decodes,
+        decode_threshold=v41.decode_threshold,
+        require_uniform=v41_indexer_mod.v41_indexer_requires_uniform_decodes(config),
         treat_short_extends_as_decodes=True,
     ) == (1, 1, 3, 4096)
 
@@ -290,15 +312,17 @@ def test_indexer_uses_the_shared_decode_boundary(monkeypatch, tp_rank):
 def test_indexer_uniform_decode_boundary_mismatch_stays_head_sharded(
     monkeypatch, tp_rank
 ):
-    """Mixed decode lengths that the indexer splits differently disable ShardQ."""
-    from vllm.v1.attention.backends.mla import indexer as indexer_mod
+    """V4.1 falls back on mixed decode lengths while shared split stays base."""
+    from vllm.models.deepseek_v41 import indexer_metadata as v41_indexer_mod
 
-    monkeypatch.setattr(indexer_mod, "indexer_requires_uniform_decodes", lambda _: True)
-    config = _config(min_tokens=1024, topk=512, num_spec=1)
+    monkeypatch.setattr(
+        v41_indexer_mod, "v41_indexer_requires_uniform_decodes", lambda _: True
+    )
+    config = _indexer_builder_config()
     config.speculative_config.max_num_new_slots_for_drafting = 0
 
     mixed = _metadata([32768, 32768, 32768], [2, 1, 4096])
-    assert shardq.build_shardq_split(mixed, config) is None
+    assert shardq.build_shardq_split(mixed, config) is not None
     assert dsv41_shardq.build_dsv41_shardq(mixed, config, CPU) is None
 
     uniform = _metadata([32768, 32768, 32768], [2, 2, 4096])

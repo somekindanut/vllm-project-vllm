@@ -22,12 +22,12 @@ from vllm.model_executor.kernels.attention.dsa.sparse_mqa_logits import (
     has_deep_select,
     pick_sparse_block_kv,
 )
+from vllm.models.deepseek_v41.indexer_metadata import DeepseekV41IndexerMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import has_deep_gemm_sparse_mqa
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
 )
 from vllm.v1.kv_cache_interface import AttentionSpec
@@ -80,7 +80,7 @@ class DeepseekV41SparseIndexerBackend(DeepseekV41IndexerBackend):
         return DeepseekV41SparseIndexerMetadataBuilder
 
 
-class DeepseekV41SparseIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+class DeepseekV41SparseIndexerMetadataBuilder(DeepseekV41IndexerMetadataBuilder):
     """Dense indexer metadata plus the sparse-logits row scratch.
 
     Every requirement of the sparse kernels is checked here, at engine start,

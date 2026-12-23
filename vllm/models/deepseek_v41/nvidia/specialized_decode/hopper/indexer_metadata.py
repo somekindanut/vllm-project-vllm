@@ -21,10 +21,10 @@ replicated, and splitting those as well gained another 0.3% there.
 
 import torch
 
+from vllm.models.deepseek_v41.indexer_metadata import DeepseekV41IndexerMetadataBuilder
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
 )
 
@@ -57,7 +57,7 @@ def prefill_row_shard(
     )
 
 
-class HopperIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+class HopperIndexerMetadataBuilder(DeepseekV41IndexerMetadataBuilder):
     """The stock indexer metadata, with prefill rows split over the TP ranks
     from `ROW_SHARD_MIN_WORK`."""
 

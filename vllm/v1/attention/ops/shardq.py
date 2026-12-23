@@ -186,26 +186,6 @@ def build_shardq_split(
             num_decode_tokens,
         ):
             return None
-    # The indexer scores rows with its own decode/prefill split. If its
-    # uniform-decode split differs from ShardQ's, neither attention nor the
-    # indexer can use the token-sharded layout for this step.
-    from vllm.v1.attention.backends.mla.indexer import (
-        indexer_requires_uniform_decodes,
-    )
-
-    indexer_split = split_decodes_and_prefills(
-        common_attn_metadata,
-        decode_threshold=decode_threshold,
-        require_uniform=indexer_requires_uniform_decodes(vllm_config),
-        treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
-    )
-    if indexer_split != (
-        num_decodes,
-        num_prefills,
-        num_decode_tokens,
-        num_prefill_tokens,
-    ):
-        return None
     min_tokens = vllm_config.attention_config.sparse_mla_shard_q_min_tokens
     if num_prefills == 0 or num_prefill_tokens < min_tokens:
         return None

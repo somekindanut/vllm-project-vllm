@@ -29,12 +29,12 @@ from vllm.model_executor.warmup.jit_warmup_cutedsl_helper import (
     CuTeDSLLaunchSpec,
     VllmCuTeDSLJitKernel,
 )
+from vllm.models.deepseek_v41.indexer_metadata import DeepseekV41IndexerMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
     dsa_indexer_uses_fp4,
 )
@@ -173,7 +173,7 @@ class CandidateIndexerBackend(DeepseekV41IndexerBackend):
         return CandidateIndexerMetadataBuilder
 
 
-class CandidateIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+class CandidateIndexerMetadataBuilder(DeepseekV41IndexerMetadataBuilder):
     def __init__(
         self,
         kv_cache_spec: KVCacheSpec,
