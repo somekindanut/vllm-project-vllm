@@ -1915,7 +1915,7 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
             response = producer._xfer_resp_decoder.decode(payload)
             assert response.status == MooncakeXferResponseStatus.FINISH
             assert not response.ok_reqs
-            assert not response.err_reqs
+            assert response.err_reqs == ["d-req-1"]
         finally:
             producer.shutdown()
             producer.is_kv_consumer = True
@@ -4296,7 +4296,83 @@ async def test_send_kv_to_decode_bounds_admission_and_rechecks_expiry():
             )
             assert resp.status == MooncakeXferResponseStatus.FINISH
             assert not resp.ok_reqs
+            assert resp.err_reqs == ["d-q"]
+            assert resp.err_msg == (
+                "The prefiller released this transfer before sending it."
+            )
         finally:
             producer.sender_loop = origin_loop
             producer.shutdown()
             _stub_worker_shutdown(producer, lambda: None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+async def test_orphan_pull_placeholder_is_reclaimed(monkeypatch):
+    """A decoder-created placeholder expires instead of living forever."""
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "0")
+    config, caches = _single_layer_cache()
+    with mooncake_register_worker(config, kv_role="kv_producer") as (worker, _):
+        try:
+            worker.register_kv_caches(caches)
+            meta = _xfer_meta(
+                worker.registered_regions,
+                {"d-req": ("xfer-orphan", [[1]])},
+            )
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            await worker.send_kv_to_decode(b"d", sock, meta)
+
+            send_meta = worker.reqs_need_send["xfer-orphan"]
+            assert send_meta.expire_time != float("inf")
+            send_meta.expire_time = time.perf_counter() - 1
+            worker._expire_sends()
+            assert "xfer-orphan" not in worker.reqs_need_send
+        finally:
+            worker.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+async def test_pull_wait_wakes_on_dropped_transfer(monkeypatch):
+    """Dropping a transfer answers the waiting decoder instead of stranding it."""
+    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "30")
+    config, caches = _single_layer_cache()
+    with mooncake_register_worker(config, kv_role="kv_producer") as (worker, _):
+        try:
+            worker.register_kv_caches(caches)
+            meta = _xfer_meta(
+                worker.registered_regions,
+                {"d-req": ("xfer-abort", [[1]])},
+            )
+            sock = AsyncMock(spec=zmq.asyncio.Socket, send_multipart=AsyncMock())
+            wait_started = asyncio.Event()
+            original_wait = worker._wait_for_blocks
+
+            async def wait_for_blocks(*args, **kwargs):
+                wait_started.set()
+                return await original_wait(*args, **kwargs)
+
+            with (
+                patch.object(worker, "_send_blocks") as send,
+                patch.object(worker, "_wait_for_blocks", side_effect=wait_for_blocks),
+            ):
+                pull = asyncio.create_task(worker.send_kv_to_decode(b"d", sock, meta))
+                await asyncio.wait_for(wait_started.wait(), timeout=5)
+                assert "xfer-abort" in worker.reqs_need_send
+                worker.reqs_need_send["xfer-abort"].expire_time = (
+                    time.perf_counter() - 1
+                )
+                worker._expire_sends()
+                assert "xfer-abort" not in worker.reqs_need_send
+                await asyncio.wait_for(pull, timeout=5)
+                send.assert_not_called()
+
+            response = worker._xfer_resp_decoder.decode(
+                sock.send_multipart.call_args.args[0][1]
+            )
+            assert response.err_reqs == ["d-req"]
+            assert response.err_msg == (
+                "The prefiller released this transfer before handing out its blocks."
+            )
+        finally:
+            worker.shutdown()
