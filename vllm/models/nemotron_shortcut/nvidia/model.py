@@ -711,6 +711,52 @@ def check_supported(vllm_config: VllmConfig) -> None:
         )
 
 
+def _configure_sparse_prefetch(vllm_config: VllmConfig) -> None:
+    options = vllm_config.additional_config
+    if (
+        not isinstance(options, dict)
+        or options.get("sparse_expert_prefetch") is not True
+    ):
+        return
+
+    from vllm import envs
+    from vllm.model_executor.offloader import PrefetchOffloader, get_offloader
+    from vllm.utils.platform_utils import is_uva_available
+
+    from .moe.experts import NemotronShortcutModelOptNvFp4MoEMethod
+
+    offloader = get_offloader()
+    if not (
+        isinstance(offloader, PrefetchOffloader)
+        and offloader.offload_params
+        and offloader.offload_params <= {"w13_weight", "w2_weight"}
+        and vllm_config.parallel_config.world_size_across_dp == 1
+        and not envs.VLLM_WEIGHT_OFFLOADING_DISABLE_UVA
+        and is_uva_available()
+    ):
+        return
+    # Every writer of a shared slot must update its row owners.
+    if not all(
+        isinstance(module, ShortcutMoELayer)
+        and isinstance(
+            module.moe.runner.routed_experts.quant_method,
+            NemotronShortcutModelOptNvFp4MoEMethod,
+        )
+        for module in offloader.weight_stagers
+    ):
+        return
+
+    from .moe.prefetch import SparseExpertPrefetch
+
+    owners: dict[torch.Tensor, torch.Tensor] = {}
+    for index, module in enumerate(offloader.weight_stagers):
+        moe = module.moe
+        device = module.input_layernorm.weight.device
+        prefetch = SparseExpertPrefetch(moe.n_routed_experts, device, index, owners)
+        offloader.weight_stagers[module] = prefetch.stage
+        moe.runner.prefetch = prefetch
+
+
 ALL_LAYER_TYPES = {
     "linear_attention": NemotronShortcutGDPLayer,
     "mlp": NemotronShortcutMLPLayer,
@@ -759,6 +805,7 @@ class NemotronShortcutTextModel(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
+        _configure_sparse_prefetch(vllm_config)
         self.residual_readout = NemotronShortcutWideResidualRead(config)
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 

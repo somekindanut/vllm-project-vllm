@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU weight prefetch through the engine on a tiny random-weight model."""
+"""CPU weight prefetch for routed experts and dense layers."""
 
 import itertools
 import math
@@ -16,6 +16,45 @@ from vllm.model_executor.model_loader import dummy_loader, weight_utils
 VOCAB = 32
 # The last token id is the image token, so the prompt does not use it.
 PROMPT = [random.Random(0).randrange(VOCAB - 1) for _ in range(300)]
+
+
+def test_sparse_prefetch_repairs_overwritten_rows() -> None:
+    """Prefetch only repeated routes, then repair misses in a shared slot."""
+    from vllm.models.nemotron_shortcut.nvidia.moe.prefetch import SparseExpertPrefetch
+
+    owners: dict[torch.Tensor, torch.Tensor] = {}
+    first, second = [
+        SparseExpertPrefetch(4, torch.device("cuda"), i, owners) for i in range(2)
+    ]
+    host = torch.empty(4, 256, 256, dtype=torch.uint8, pin_memory=True)
+    host.copy_(torch.arange(4, dtype=torch.uint8)[:, None, None])
+    other = torch.full_like(host, 255, pin_memory=True)
+    slot = torch.empty_like(host, device="cuda")
+    staged = torch.empty_like(slot)
+    route = torch.tensor([0, 1, 1, -1], device="cuda")
+    competing = torch.arange(4, device="cuda")
+
+    def load() -> None:
+        second.stage(slot, other)
+        second.ensure(competing)
+        first.stage(slot, host)
+        staged.copy_(slot)
+        first.ensure(route)
+
+    load()
+    load()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        load()
+    for expert, before, after in [
+        (2, [0, 1, 255, 255], [0, 1, 2, 255]),
+        (2, [255, 1, 255, 255], [255, 1, 2, 255]),
+        (3, [255, 1, 2, 255], [255, 1, 2, 3]),
+    ]:
+        route[0] = expert
+        graph.replay()
+        assert (staged.cpu() == torch.tensor(before)[:, None, None]).all()
+        assert (slot.cpu() == torch.tensor(after)[:, None, None]).all()
 
 
 def _same_weights_on_every_device(monkeypatch) -> None:

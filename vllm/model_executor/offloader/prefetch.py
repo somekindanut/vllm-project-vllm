@@ -10,7 +10,7 @@ graph captures, ensuring H2D copies are properly captured.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +24,8 @@ from vllm.model_executor.offloader.base import BaseOffloader, should_pin_memory
 from vllm.utils.torch_utils import get_dtype_size
 
 logger = init_logger(__name__)
+
+WeightStager = Callable[[torch.Tensor, torch.Tensor], None]
 
 
 @dataclass(slots=True)
@@ -173,6 +175,8 @@ class PrefetchOffloader(BaseOffloader):
 
         # Module offloaders and buffer pool (populated in wrap_modules/post_init)
         self.module_offloaders: list[_ModuleOffloader] = []
+        self.weight_stagers: dict[nn.Module, WeightStager | None] = {}
+        """Set a layer's (gpu_buffer, cpu_weight) callback before post_init()."""
         self.buffer_pool: StaticBufferPool | None = None
         self.total_offloaded_bytes = 0
 
@@ -190,7 +194,6 @@ class PrefetchOffloader(BaseOffloader):
             prefix = f"{prefix}."
 
         all_modules = []
-        offload_modules = []
 
         for module_index, module in enumerate(modules_generator):
             all_modules.append(module)
@@ -212,7 +215,6 @@ class PrefetchOffloader(BaseOffloader):
                 if not whitelist:
                     continue  # skip layers with no matching params
 
-                offload_modules.append(module)
                 self.module_offloaders.append(
                     _ModuleOffloader(
                         mode=self.mode,
@@ -223,8 +225,9 @@ class PrefetchOffloader(BaseOffloader):
                     )
                 )
 
-        for index, module in enumerate(offload_modules):
-            self._hook_module_forward(index, module)
+        for offloader in self.module_offloaders:
+            self.weight_stagers[offloader.module] = None
+            self._hook_module_forward(offloader.layer_idx, offloader.module)
 
         return all_modules
 
@@ -370,6 +373,7 @@ class PrefetchOffloader(BaseOffloader):
 
         # Assign buffer slots and point parameters to GPU buffers
         for idx, offloader in enumerate(self.module_offloaders):
+            offloader.stage_weight = self.weight_stagers[offloader.module]
             slot_idx = idx % self.prefetch_step
             offloader.assign_buffer_slot(self.buffer_pool, slot_idx)
 
@@ -410,6 +414,7 @@ class _ModuleOffloader:
         self.device = next(module.parameters()).device
         self.copy_stream = copy_stream
         self.layer_idx = layer_idx
+        self.stage_weight: WeightStager | None = None
         self.offloaded_bytes = 0
 
         # Event to signal when H2D copy to static buffer is complete.
@@ -560,7 +565,10 @@ class _ModuleOffloader:
                     "causes stream synchronization that breaks "
                     "event-based fork synchronization."
                 )
-                gpu_buffer.copy_(cpu_storage, non_blocking=True)
+                if self.stage_weight is not None:
+                    self.stage_weight(gpu_buffer, cpu_storage)
+                else:
+                    gpu_buffer.copy_(cpu_storage, non_blocking=True)
 
         # Record completion event for _wait_for_layer to use
         self._copy_done_event.record(self.copy_stream)
