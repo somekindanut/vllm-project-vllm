@@ -330,7 +330,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # [0]: GEMM start / post-GEMM event0. [1..3]: GEMM done events;
         # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
         # before post-GEMM starts.
-        self.ln_events = [torch.cuda.Event() for _ in range(4)]
+        event_cls = torch.xpu.Event if current_platform.is_xpu() else torch.cuda.Event
+        self.ln_events = [event_cls() for _ in range(4)]
 
         assert cache_config is not None, "DeepseekV4 attention requires cache_config"
         # ---- Attention / KV-cache setup ----
@@ -1025,10 +1026,8 @@ class DeepseekV4Indexer(nn.Module):
 
         # None on ROCm — maybe_execute_in_parallel falls back to sequential.
         self.aux_stream = aux_stream
-        self.ln_events: list[torch.cuda.Event] = [
-            torch.cuda.Event(),
-            torch.cuda.Event(),
-        ]
+        event_cls = torch.xpu.Event if current_platform.is_xpu() else torch.cuda.Event
+        self.ln_events = [event_cls(), event_cls()]
 
         if vllm_config.kernel_config.enable_jit_warmup:
             self._register_q_quant_warmup()
