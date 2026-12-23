@@ -11,8 +11,9 @@
 - `attn_swa_verify`: verify attention of the sliding-window (BF16 KV) layers
   (`attention.swa_decode_bf16kv`).
 - `attn_prefill_fp8kv`: global-layer prefill / extend attention
-  (`attention.fp8kv_prefill`) of steps with at most 4096 new tokens per
-  sequence.
+  (`attention.fp8kv_prefill`) of steps with at most
+  `ergo_prefill_fp8kv_max_query_len` new tokens per sequence, or
+  `PREFILL_BATCH_MAX_QUERY_LEN` when the call extends several sequences.
 
 The routes serve every step size their entries accept, including the parts
 of a `--monokernel` step that run in vLLM (the attention, the first layer's
@@ -54,6 +55,9 @@ WO_MAX_ROWS = 288
 # preshuffled-weight GEMM above (the faster of the two on the packed weight).
 WO_PACKED_MAX_ROWS = 768
 PREFILL_MAX_QUERY_LEN = 4096
+# Same limit for a call that extends several sequences, on an entry that takes
+# their host lengths.
+PREFILL_BATCH_MAX_QUERY_LEN = 16384
 
 _scratch: dict[tuple, torch.Tensor] = {}
 
@@ -67,6 +71,13 @@ def _unpacked(wp: torch.Tensor) -> torch.Tensor:
     if out is None:
         out = _scratch[key] = torch.empty_like(wp)
     return unpack_weight(wp, out)
+
+
+def key_norm_limit(weight: torch.Tensor) -> float:
+    """A limit on the L2 norm of every key of one head, new or cached: an
+    RMS-normed row has |K| <= sqrt(head_dim) max|weight|, RoPE keeps it, and
+    e4m3 adds at most 1 / 16 to it."""
+    return 1.08 * weight.numel() ** 0.5 * weight.abs().max().item()
 
 
 def _stock_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -90,6 +101,8 @@ class ErgoAttentionKernels:
         self.wo = ROUTES.on("attn_wo_skinny")
         self.verify = ROUTES.on("attn_swa_verify" if is_local else "attn_verify_fp8kv")
         self.prefill = not is_local and ROUTES.on("attn_prefill_fp8kv")
+        self.prefill_host_lens = False
+        self.prefill_kw: dict[str, float] = {}
         # Packed weights: the parameters themselves unless `dual`.
         self.wqkv_packed: torch.Tensor | None = None
         self.wo_packed: torch.Tensor | None = None
@@ -139,6 +152,12 @@ class ErgoAttentionKernels:
                 )
                 self.prefill = False
             else:
+                # host lengths let the kernel plan its launches per sequence
+                self.prefill_host_lens = (
+                    "seq_lens_host" in inspect.signature(fp8kv_prefill).parameters
+                )
+                if "k_norm" in inspect.signature(fp8kv_prefill).parameters:
+                    self.prefill_kw["k_norm"] = key_norm_limit(layer.k_norm.weight)
                 fp8kv_prefill_warm_up(layer.wqkv.weight.device)
                 impl.akr_prefill = self.prefill_attention
 
@@ -357,10 +376,28 @@ class ErgoAttentionKernels:
         max_seqlen_q: int,
         max_seqlen_k: int,
         output,
+        seq_lens_host: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+        new_prompts: bool = False,
     ) -> bool:
         """Causal attention of new tokens over the paged FP8 cache (prefix)
-        and their own BF16 K/V; False: not served."""
-        if max_seqlen_q > self.prefill_max_query_len or key is None:
+        and their own BF16 K/V; False: not served. `seq_lens_host`: host copies
+        of the rows' (query lengths, sequence lengths). `new_prompts`: rows
+        without a cached prefix. With the OPUS prefill flag, these are served
+        up to at least PREFILL_MAX_QUERY_LEN (a lower limit routes extends
+        only)."""
+        limit = self.prefill_max_query_len
+        if impl.use_opus_prefill:
+            if new_prompts:
+                limit = max(limit, PREFILL_MAX_QUERY_LEN)
+        elif (
+            not new_prompts
+            and block_table.shape[0] > 1
+            and seq_lens_host is not None
+            and self.prefill_host_lens
+        ):
+            # with host lengths the entry may plan one launch per sequence
+            limit = max(limit, PREFILL_BATCH_MAX_QUERY_LEN)
+        if max_seqlen_q > limit or key is None:
             return False
         from amd_kernels.attention import fp8kv_prefill, fp8kv_prefill_blocker
 
@@ -383,7 +420,9 @@ class ErgoAttentionKernels:
         kw = dict(k_new=key, v_new=value)
         if not covered("fp8kv_prefill", fp8kv_prefill_blocker(*args, **kw)):
             return False
-        fp8kv_prefill(*args, **kw)
+        if seq_lens_host is not None and self.prefill_host_lens:
+            kw["seq_lens_host"] = seq_lens_host
+        fp8kv_prefill(*args, **kw, **self.prefill_kw)
         return True
 
 
