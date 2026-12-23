@@ -84,7 +84,8 @@ def test_runs_follow_zigzag_chunks(tp_rank):
     """A rank's zigzag chunks become two prefill runs ending at their tokens."""
     seq_len = 8192
     cm = _metadata([seq_len], [seq_len])
-    plan = dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU)
+    config = _config(step_tokens=8192)
+    plan = dsv41_shardq.build_dsv41_shardq(cm, config, CPU)
     assert plan is not None
     sharded = plan.sharded_cm
 
@@ -105,7 +106,7 @@ def test_runs_follow_zigzag_chunks(tp_rank):
     assert sum(plan.exchange.num_tokens_per_rank) == seq_len
     assert plan.exchange.token_ids.numel() == seq_len
     # Every builder builds its own plan for the same step.
-    again = dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU)
+    again = dsv41_shardq.build_dsv41_shardq(cm, config, CPU)
     assert again is not None and again is not plan
     np.testing.assert_array_equal(
         again.sharded_cm.slot_mapping.numpy(), sharded.slot_mapping.numpy()
@@ -115,7 +116,7 @@ def test_runs_follow_zigzag_chunks(tp_rank):
 def test_decode_prefix_stays_head_sharded(tp_rank):
     """Decode tokens stay in place; only the post-decode tokens are split."""
     cm = _metadata([1, 4096], [1, 4096])
-    plan = dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU)
+    plan = dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=4096), CPU)
     assert plan is not None
     assert plan.exchange.num_decode_tokens == 1
     # Rank 1 owns chunks 1 and 6 of the second request's eight chunks.
@@ -137,10 +138,15 @@ def test_short_step_stays_head_sharded(tp_rank):
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
 
+def test_16384_ordinary_step_stays_head_sharded(tp_rank):
+    """An ordinary 16K prefill stays below the 32768 default step floor."""
+    cm = _metadata([16384], [16384])
+    assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
+
+
 def test_step_at_min_tokens_splits(tp_rank):
-    """A request at the V4.1 internal step floor reaches the split; the
-    4K/8K performance crossover is still being re-measured."""
-    cm = _metadata([3072], [3072])
+    """A two-request ordinary step at the 32768 internal floor reaches ShardQ."""
+    cm = _metadata([16384, 16384], [16384, 16384])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is not None
 
 
@@ -150,7 +156,10 @@ def test_small_requests_in_a_big_batch_stay_head_sharded(tp_rank):
     cm = _metadata([512] * 8, [512] * 8)
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
-    cm = _metadata([2048] * 2, [2048] * 2)
+    cm = _metadata([16384, 16384, 512], [16384, 16384, 512])
+    assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
+
+    cm = _metadata([16384, 16384], [16384, 16384])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is not None
 
 
@@ -161,7 +170,7 @@ def test_long_context_tail_chunk_still_splits(tp_rank):
     assert plan is not None
     assert plan.exchange.num_decode_tokens == 0
     assert (
-        dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=8192), CPU)
+        dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=65536), CPU)
         is not None
     )
 
@@ -202,6 +211,7 @@ def test_mixed_long_context_step_follows_the_step_threshold(tp_rank):
     assert (
         dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=4096), CPU) is None
     )
+    assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
     assert (
         dsv41_shardq.build_dsv41_shardq(cm, _config(min_tokens=4096), CPU) is None
     )
@@ -245,7 +255,7 @@ def test_spec_decode_sized_run_stays_head_sharded(tp_rank):
 def test_spec_decode_extra_slots_use_the_shared_decode_boundary(tp_rank):
     """Drafter extra slots are part of max_decode_query_len, so eligibility
     must keep the same decode/prefill boundary as build_shardq_split."""
-    cm = _metadata([4096, 4096], [3, 4096])
+    cm = _metadata([32768, 32768], [3, 4096])
     config = _config(min_tokens=1024, topk=512, num_spec=1)
     split = shardq.build_shardq_split(cm, config)
     assert split is not None
@@ -256,7 +266,7 @@ def test_spec_decode_extra_slots_use_the_shared_decode_boundary(tp_rank):
 
 def test_every_rank_takes_the_same_decision(tp_rank):
     """Ranks must agree on the shared per-request checks."""
-    config = _config()
+    config = _config(step_tokens=3072)
     wide = _metadata([4500, 2048], [4500, 2048])
     assert shardq.build_shardq_split(wide, config) is not None
     assert all(
@@ -274,7 +284,7 @@ def test_width_check_rejects_narrow_runs(tp_rank):
     """Use a synthetic large TP to isolate the shared width formula; at TP=4
     the per-request floors normally reject narrow runs first."""
     split = SimpleNamespace(num_tokens_per_rank=np.ones(1000, dtype=np.int64))
-    config = _config()
+    config = _config(step_tokens=3072)
     narrow = _metadata([3500], [3500])
     assert not dsv41_shardq.dsv41_shardq_eligible(narrow, config, split)
 
@@ -284,7 +294,7 @@ def test_width_check_rejects_narrow_runs(tp_rank):
 
 def test_eligibility_requires_per_request_tokens(tp_rank):
     """Short requests are rejected even when the generic split would allow it."""
-    config = _config()
+    config = _config(step_tokens=3072)
     uneven = _metadata([4500, 15], [4500, 15])
     split = shardq.build_shardq_split(uneven, config)
     assert split is not None

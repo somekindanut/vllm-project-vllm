@@ -102,9 +102,10 @@ class DSV41ShardQ:
 
 # V4.1 ShardQ eligibility heuristics. The public step floor remains
 # sparse_mla_shard_q_min_tokens (default 1024); these tighter values stay
-# internal to V4.1. The measured 4K/8K default-path regression on the current
-# TP8 baseline is still being rechecked, so 3072 is not claimed as a crossover.
-DSV41_SHARDQ_DEFAULT_STEP_TOKENS = 3072
+# internal to V4.1. On the TP8 Marlin/EP/FULL_DECODE_ONLY/prefix-caching
+# baseline ordinary prefill below 32K regresses, while 32K+ chunks benefit,
+# so the default internal step floor is 32768.
+DSV41_SHARDQ_DEFAULT_STEP_TOKENS = 32768
 SHARDQ_MIN_REQUEST_TOKENS = 2048
 SHARDQ_LONG_CONTEXT_MIN_SEQ = 32768
 SHARDQ_LONG_CONTEXT_MIN_TOKENS = 1024
