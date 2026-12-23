@@ -319,15 +319,21 @@ class SchedulerOffloadConfig(NamedTuple):
 
 
 class _ChunkKeys(Sequence[OffloadKey]):
+    __slots__ = ("hashes", "group_idx_bytes", "stride", "indices")
+
     def __init__(
         self,
         hashes: Sequence[bytes],
-        group_idx: int,
+        group_idx: int | bytes,
         stride: int,
         indices: range | None = None,
     ):
         self.hashes = hashes
-        self.group_idx = group_idx
+        self.group_idx_bytes = (
+            group_idx
+            if isinstance(group_idx, bytes)
+            else group_idx.to_bytes(4, "big", signed=False)
+        )
         self.stride = stride
         self.indices = indices
 
@@ -336,11 +342,20 @@ class _ChunkKeys(Sequence[OffloadKey]):
             return self.indices
         return range(self.stride - 1, len(self.hashes), self.stride)
 
+    def iter_range(self, start: int, stop: int) -> Iterator[OffloadKey]:
+        """Iterate keys in chunk range [start, stop) without slicing."""
+        hashes = self.hashes
+        group_idx_bytes = self.group_idx_bytes
+        for i in self._range()[start:stop]:
+            yield OffloadKey(hashes[i] + group_idx_bytes)
+
     def __len__(self) -> int:
         return len(self._range())
 
     def __iter__(self) -> Iterator[OffloadKey]:
-        return (make_offload_key(self.hashes[i], self.group_idx) for i in self._range())
+        hashes = self.hashes
+        group_idx_bytes = self.group_idx_bytes
+        return (OffloadKey(hashes[i] + group_idx_bytes) for i in self._range())
 
     @overload
     def __getitem__(self, idx: int) -> OffloadKey: ...
@@ -350,8 +365,8 @@ class _ChunkKeys(Sequence[OffloadKey]):
     def __getitem__(self, idx: int | slice) -> "OffloadKey | _ChunkKeys":
         index = self._range()[idx]
         if isinstance(index, range):
-            return _ChunkKeys(self.hashes, self.group_idx, self.stride, index)
-        return make_offload_key(self.hashes[index], self.group_idx)
+            return _ChunkKeys(self.hashes, self.group_idx_bytes, self.stride, index)
+        return OffloadKey(self.hashes[index] + self.group_idx_bytes)
 
 
 class KeyBatch(NamedTuple):
@@ -516,10 +531,13 @@ class RequestOffloadState:
             for group in self.config.kv_group_configs
         )
         params = self.req.kv_transfer_params
+        if not params:
+            self.load_tier_filter = TierFilter.ALL
+            return
         self.load_tier_filter = parse_load_tier_filter(params)
 
         # NOTE: This field is experimental and subject to change in the future.
-        raw = params.get("max_load_tokens") if params else None
+        raw = params.get("max_load_tokens")
         if type(raw) is int and raw >= 0:
             self.max_load_tokens = raw
             logger.debug(
