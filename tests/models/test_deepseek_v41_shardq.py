@@ -330,6 +330,31 @@ def test_indexer_uniform_decode_boundary_mismatch_stays_head_sharded(
     assert dsv41_shardq.build_dsv41_shardq(uniform, config, CPU) is not None
 
 
+def test_shardq_cache_without_eligibility_uses_generic_split(monkeypatch, tp_rank):
+    """A cache with only use_shardq keeps the generic shared split."""
+    from vllm.v1.attention.backends.mla.indexer import _resolve_shardq_eligibility
+
+    cache = SimpleNamespace(use_shardq=True)
+    assert _resolve_shardq_eligibility({"indexer": cache}, ["indexer"]) is None
+
+    config = _indexer_builder_config()
+    config.speculative_config.max_num_new_slots_for_drafting = 0
+    mixed = _metadata([32768, 32768, 32768], [2, 1, 4096])
+    assert shardq.build_shardq_split(mixed, config) is not None
+
+
+def test_rocm_indexer_shardq_cache_has_no_nvidia_eligibility():
+    """ROCm's indexer-only ShardQ cache carries no NVIDIA eligibility hook."""
+    from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
+    from vllm.v1.attention.backends.mla.indexer import _resolve_shardq_eligibility
+
+    cache = object.__new__(DeepseekV4IndexerCache)
+    torch.nn.Module.__init__(cache)
+    cache.use_shardq = cache.gather_shardq_topk = True
+    assert getattr(cache, "shardq_eligibility", None) is None
+    assert _resolve_shardq_eligibility({"indexer": cache}, ["indexer"]) is None
+
+
 def test_every_rank_takes_the_same_decision(tp_rank):
     """Ranks must agree on the shared per-request checks."""
     config = _config()
@@ -439,6 +464,26 @@ def test_candidate_source_and_later_layers_do_not_enable_shardq():
         )
         DeepseekV4FlashMLAAttention.set_shardq_enabled(attn, True)
         assert attn.use_shardq is expected
+
+
+def test_finalize_shardq_attaches_nvidia_eligibility_only_when_enabled():
+    """NVIDIA V4.1 attaches and removes the indexer hook with ShardQ."""
+    from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache
+    from vllm.models.deepseek_v41.nvidia import model as dsv41_model
+
+    cache = object.__new__(DeepseekV4IndexerCache)
+    torch.nn.Module.__init__(cache)
+    cache.use_shardq = False
+    attn = _FakeShardQAttn(True, caches=[cache])
+    layers = [_FakeShardQLayer(attn)]
+
+    dsv41_model._finalize_shardq(layers, True)
+    assert cache.use_shardq is True
+    assert cache.shardq_eligibility is dsv41_shardq.dsv41_shardq_eligible
+
+    dsv41_model._finalize_shardq(layers, False)
+    assert cache.use_shardq is False
+    assert not hasattr(cache, "shardq_eligibility")
 
 
 def test_finalize_shardq_allocates_once_when_enabled():

@@ -88,7 +88,10 @@ from vllm.models.deepseek_v4.nvidia.model import (
 from vllm.models.deepseek_v4.nvidia.model import (
     DeepseekV4MoE as DeepseekV4MoEBase,
 )
-from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+from vllm.models.deepseek_v41.attention import (
+    DeepseekV4Attention,
+    DeepseekV4IndexerCache,
+)
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn import (
     DeepseekV4MegaAttnAttention,
@@ -98,6 +101,7 @@ from vllm.models.deepseek_v41.nvidia.flashinfer_sparse import (
     DeepseekV4FlashInferSM120Attention,
 )
 from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
+from vllm.models.deepseek_v41.shardq import dsv41_shardq_eligible
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -381,6 +385,11 @@ def _finalize_shardq(layers: Iterable[nn.Module], enabled: bool) -> None:
             attn.set_shardq_enabled(False)
     for cache, users in domains.values():
         cache.use_shardq = all(user.use_shardq for user in users)
+        if isinstance(cache, DeepseekV4IndexerCache):
+            if cache.use_shardq:
+                cache.shardq_eligibility = dsv41_shardq_eligible
+            elif hasattr(cache, "shardq_eligibility"):
+                delattr(cache, "shardq_eligibility")
 
     workspace_allocator = next(
         (attn.allocate_shardq_workspace for attn in attentions if attn.use_shardq),

@@ -73,7 +73,6 @@ from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.models.deepseek_v41.common.ops.fused_layout import Q_CHUNK
 from vllm.models.deepseek_v41.common.rope import build_deepseek_v4_rope
 from vllm.models.deepseek_v41.compressor import DeepseekCompressor
-from vllm.models.deepseek_v41.shardq import dsv41_shardq_eligible
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import (
@@ -1414,9 +1413,6 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
             ),
         )
         return FullAttentionManager.layer_config(spec)
-
-    # The attention path and the indexer must reject the same splits.
-    shardq_eligibility = staticmethod(dsv41_shardq_eligible)
 
     def forward(self): ...
 
