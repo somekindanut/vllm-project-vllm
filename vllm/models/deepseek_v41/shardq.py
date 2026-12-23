@@ -100,17 +100,25 @@ class DSV41ShardQ:
         return replay_start.index_select(0, self.run_req)
 
 
-# H20 crossover for DSV4.1: a single-request step is 7.5% slower at 1K, a wash
-# at 2K-2.5K, and wins from 3K (1.5%, growing with context).  The same holds
-# per request: a batch of short requests does not amortize the exchanges even
-# when the step's total is large, so the main path also requires every request
-# to contribute SHARDQ_MIN_REQUEST_TOKENS.  A short step whose own long-context
-# requests reach SHARDQ_LONG_CONTEXT_MIN_TOKENS (a tail chunk) still pays,
-# since the indexer's cost per row grows with the context length.
-SHARDQ_MIN_TOKENS = 3072
+# V4.1 ShardQ eligibility heuristics. The public step floor remains
+# sparse_mla_shard_q_min_tokens (default 1024); these tighter values stay
+# internal to V4.1. The measured 4K/8K default-path regression on the current
+# TP8 baseline is still being rechecked, so 3072 is not claimed as a crossover.
+DSV41_SHARDQ_DEFAULT_STEP_TOKENS = 3072
 SHARDQ_MIN_REQUEST_TOKENS = 2048
 SHARDQ_LONG_CONTEXT_MIN_SEQ = 32768
 SHARDQ_LONG_CONTEXT_MIN_TOKENS = 1024
+
+
+def _dsv41_shardq_step_tokens(vllm_config: "VllmConfig") -> int:
+    """V4.1's internal step floor; tests may override it without a public field."""
+    return int(
+        getattr(
+            vllm_config,
+            "_dsv41_shardq_step_tokens",
+            DSV41_SHARDQ_DEFAULT_STEP_TOKENS,
+        )
+    )
 
 
 def dsv41_shardq_eligible(
@@ -126,13 +134,15 @@ def dsv41_shardq_eligible(
     the step's shared query lengths, so every TP rank reaches the same
     decision and no rank can stay behind while its peers exchange.
 
-    Short steps stay head-sharded: below `SHARDQ_MIN_TOKENS` prefill tokens,
-    or when a request in the step is shorter than
-    `SHARDQ_MIN_REQUEST_TOKENS`, the exchanges cost more than the sharded
-    indexer saves, unless the step's long-context requests themselves
-    contribute enough tokens to be a tail chunk.  Counting only those
-    requests keeps a long context that this step barely extends from dragging
-    a batch of short prefills into the split.
+    Every prefill request must pass that width check. Long-context requests
+    (sequence length >= 32K) must contribute at least 1024 query tokens; all
+    other requests must contribute at least 2048. A normal or mixed step also
+    needs max(sparse_mla_shard_q_min_tokens, V4.1's internal step floor) tokens.
+    A step made entirely of long-context requests may use the lower floor
+    max(sparse_mla_shard_q_min_tokens, 1024) instead. Raising the public
+    ``sparse_mla_shard_q_min_tokens`` therefore also blocks shorter long-context
+    tail chunks; lowering it below 1024 does not lower the V4.1 normal-batch
+    floor.
     """
     max_decode = max_decode_query_len(vllm_config)
     num_chunks = 2 * int(split.num_tokens_per_rank.size)
@@ -144,18 +154,25 @@ def dsv41_shardq_eligible(
     prefill_lens = cm.query_start_loc_cpu.diff().numpy()[num_decodes:]
     if prefill_lens.size == 0:
         return False
+    if int(prefill_lens.min()) < (max_decode + 1) * num_chunks:
+        return False
     seq_lens = cm.seq_lens_cpu_upper_bound
     assert seq_lens is not None
     prefill_seq_lens = seq_lens[num_decodes : cm.num_reqs].numpy()
-    long_context_tokens = int(
-        prefill_lens[prefill_seq_lens >= SHARDQ_LONG_CONTEXT_MIN_SEQ].sum()
+    is_long_context = prefill_seq_lens >= SHARDQ_LONG_CONTEXT_MIN_SEQ
+    min_request_tokens = np.where(
+        is_long_context,
+        SHARDQ_LONG_CONTEXT_MIN_TOKENS,
+        SHARDQ_MIN_REQUEST_TOKENS,
     )
-    if long_context_tokens < SHARDQ_LONG_CONTEXT_MIN_TOKENS:
-        if num_prefill_tokens < SHARDQ_MIN_TOKENS:
-            return False
-        if int(prefill_lens.min()) < SHARDQ_MIN_REQUEST_TOKENS:
-            return False
-    return int(prefill_lens.min()) >= (max_decode + 1) * num_chunks
+    if (prefill_lens < min_request_tokens).any():
+        return False
+    public_min_tokens = vllm_config.attention_config.sparse_mla_shard_q_min_tokens
+    if is_long_context.all():
+        step_tokens = max(public_min_tokens, SHARDQ_LONG_CONTEXT_MIN_TOKENS)
+    else:
+        step_tokens = max(public_min_tokens, _dsv41_shardq_step_tokens(vllm_config))
+    return num_prefill_tokens >= step_tokens
 
 
 def build_dsv41_shardq(

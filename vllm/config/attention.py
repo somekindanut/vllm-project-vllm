@@ -174,9 +174,11 @@ class AttentionConfig:
     gfx950 only), and only with fewer than 16 local heads (e.g. HY4 at TP8).
     DeepSeek-V4.1 on ROCm shards only its indexer prefill this way and
     all-gathers the top-k back, with its attention sharded by head. On NVIDIA,
-    DeepSeek-V4.1 additionally requires DCP=1 and 3072 prefill tokens per step
-    with 2048 per request, or a long-context tail of 1024 tokens at 32K+
-    context."""
+    DeepSeek-V4.1 additionally requires DCP=1 and its internal step floor
+    (max of `sparse_mla_shard_q_min_tokens` and 3072 by default) for ordinary
+    batches, with at least 2048 tokens per regular request and 1024 per 32K+
+    context request; a step made entirely of 32K+ requests may use the lower
+    floor max(`sparse_mla_shard_q_min_tokens`, 1024)."""
 
     sparse_mla_shard_q_mode: Literal["default", "fuse_sp"] = "default"
     """ShardQ projection and communication mode. "default" uses head-sharded

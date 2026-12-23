@@ -18,7 +18,13 @@ WORLD = 4
 CPU = torch.device("cpu")
 
 
-def _config(min_tokens: int = 1024, topk: int = 512, num_spec: int = 0):
+def _config(
+    min_tokens: int = 1024,
+    topk: int = 512,
+    num_spec: int = 0,
+    *,
+    step_tokens: int = dsv41_shardq.DSV41_SHARDQ_DEFAULT_STEP_TOKENS,
+):
     speculative_config = (
         SimpleNamespace(
             num_speculative_tokens=num_spec,
@@ -43,6 +49,7 @@ def _config(min_tokens: int = 1024, topk: int = 512, num_spec: int = 0):
             max_prefill_cudagraph_capture_tokens=None,
             max_cudagraph_capture_size=None,
         ),
+        _dsv41_shardq_step_tokens=step_tokens,
     )
 
 
@@ -55,14 +62,6 @@ def tp_rank(monkeypatch):
         lambda: SimpleNamespace(world_size=WORLD, rank_in_group=state.rank),
     )
     return state
-
-
-@pytest.fixture
-def any_step_size(monkeypatch):
-    """Exercise the split mechanics independent of the step-size gate."""
-    monkeypatch.setattr(dsv41_shardq, "SHARDQ_MIN_TOKENS", 1)
-    monkeypatch.setattr(dsv41_shardq, "SHARDQ_LONG_CONTEXT_MIN_SEQ", 1)
-    monkeypatch.setattr(dsv41_shardq, "SHARDQ_LONG_CONTEXT_MIN_TOKENS", 1)
 
 
 def _plan_on_rank(cm, config, tp_rank, rank):
@@ -113,7 +112,7 @@ def test_runs_follow_zigzag_chunks(tp_rank):
     )
 
 
-def test_decode_prefix_stays_head_sharded(tp_rank, any_step_size):
+def test_decode_prefix_stays_head_sharded(tp_rank):
     """Decode tokens stay in place; only the post-decode tokens are split."""
     cm = _metadata([1, 4096], [1, 4096])
     plan = dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU)
@@ -124,24 +123,22 @@ def test_decode_prefix_stays_head_sharded(tp_rank, any_step_size):
     assert plan.sharded_cm.query_start_loc.tolist() == [0, 512, 1024]
 
 
-def test_chunked_prefill_below_window_still_splits(tp_rank, any_step_size):
-    """A main prefill step can be no wider than the sliding window without
-    being the bounded-replay batch, so the split must stay enabled."""
-    cm = _metadata([2048] * 8, [128] * 8)
+def test_long_context_chunked_prefills_still_split(tp_rank):
+    """A step made entirely of long-context chunks can use the lower floor."""
+    cm = _metadata([32768] * 8, [1024] * 8)
     for rank in range(WORLD):
         assert _plan_on_rank(cm, _config(), tp_rank, rank) is not None
 
 
 def test_short_step_stays_head_sharded(tp_rank):
-    """Below SHARDQ_MIN_TOKENS prefill tokens a short-context step does not
-    pay back the exchanges."""
+    """Below the V4.1 internal step floor a short-context step does not pay
+    back the exchanges."""
     cm = _metadata([2048], [2048])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
 
 def test_step_at_min_tokens_splits(tp_rank):
-    """SHARDQ_MIN_TOKENS is the measured crossover: at that size the split
-    starts to pay."""
+    """At the V4.1 internal step floor the split starts to pay."""
     cm = _metadata([3072], [3072])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is not None
 
@@ -157,46 +154,85 @@ def test_small_requests_in_a_big_batch_stay_head_sharded(tp_rank):
 
 
 def test_long_context_tail_chunk_still_splits(tp_rank):
-    """A tail chunk below SHARDQ_MIN_TOKENS still pays at long context."""
+    """A tail chunk made only of long-context requests uses the lower floor."""
     cm = _metadata([32768], [2048])
     plan = dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU)
     assert plan is not None
     assert plan.exchange.num_decode_tokens == 0
+    assert (
+        dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=8192), CPU)
+        is not None
+    )
 
 
 def test_long_context_tiny_tail_stays_head_sharded(tp_rank):
-    """Below SHARDQ_LONG_CONTEXT_MIN_TOKENS the exchanges dominate even at
-    long context."""
+    """A 32K-context request still needs its own 1024 query tokens."""
     cm = _metadata([32768], [512])
     config = _config(min_tokens=512)
     assert dsv41_shardq.build_dsv41_shardq(cm, config, CPU) is None
 
 
+def test_long_context_tail_blocked_by_raised_public_min_tokens(tp_rank):
+    """Raising the public floor also blocks shorter long-context tail chunks."""
+    cm = _metadata([32768], [1024])
+    assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is not None
+    assert (
+        dsv41_shardq.build_dsv41_shardq(cm, _config(min_tokens=2048), CPU) is None
+    )
+
+
 def test_long_context_short_chunk_does_not_drag_short_prefills(tp_rank):
     """A long context that this step barely extends must not enable ShardQ
-    on the short prefills that make up the rest of the batch; the long-context
-    request only counts the tokens it actually contributes."""
+    on the short prefills that make up the rest of the batch."""
     cm = _metadata([33000, 1008], [16, 1008])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
     cm = _metadata([33000, 1008], [1024, 1008])
-    assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is not None
+    assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
 
-def test_short_batch_stays_head_sharded(tp_rank, any_step_size):
+def test_mixed_long_context_step_follows_the_step_threshold(tp_rank):
+    """A long tail beside a 2048-token request is gated by the step floor."""
+    cm = _metadata([33000, 1008], [1024, 2048])
+    assert (
+        dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=3072), CPU)
+        is not None
+    )
+    assert (
+        dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=4096), CPU) is None
+    )
+    assert (
+        dsv41_shardq.build_dsv41_shardq(cm, _config(min_tokens=4096), CPU) is None
+    )
+
+
+def test_public_min_tokens_below_1024_does_not_lower_v41_step(tp_rank):
+    """Lowering the public floor does not lower V4.1's normal-batch floor."""
+    cm = _metadata([2048], [2048])
+    assert (
+        dsv41_shardq.build_dsv41_shardq(cm, _config(min_tokens=512), CPU) is None
+    )
+    assert (
+        dsv41_shardq.build_dsv41_shardq(
+            cm, _config(min_tokens=512, step_tokens=1024), CPU
+        )
+        is not None
+    )
+
+
+def test_short_batch_stays_head_sharded(tp_rank):
     cm = _metadata([512], [512])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
 
-def test_single_token_run_stays_head_sharded(tp_rank, any_step_size):
-    """Eight tokens over eight chunks are one-token runs, which the builders
-    would read as decodes; the shared query length rejects the split."""
+def test_single_token_run_stays_head_sharded(tp_rank):
+    """Eight tokens over eight chunks are one-token runs, below every floor."""
     cm = _metadata([8], [8])
     plan = dsv41_shardq.build_dsv41_shardq(cm, _config(min_tokens=8, topk=1), CPU)
     assert plan is None
 
 
-def test_spec_decode_sized_run_stays_head_sharded(tp_rank, any_step_size):
+def test_spec_decode_sized_run_stays_head_sharded(tp_rank):
     """A run no wider than a spec-decode request is read as a decode."""
     # 16 tokens over eight zigzag chunks are runs of two tokens; with one
     # speculative token anything up to two tokens is a decode.
@@ -217,41 +253,42 @@ def test_spec_decode_extra_slots_use_the_shared_decode_boundary(tp_rank):
     assert dsv41_shardq.build_dsv41_shardq(cm, config, CPU) is not None
 
 
-def test_every_rank_takes_the_same_decision(tp_rank, any_step_size):
-    """Ranks must agree: one rank staying head-sharded would leave the others
-    waiting in the exchange.  The width check reads the shared query lengths,
-    not this rank's runs.
-
-    15 tokens over eight chunks leave rank 0 a one-token chunk while ranks 1-3
-    get two-token chunks, so a rank-local check would disagree; 17 tokens give
-    every rank at least two tokens per chunk.
-    """
-    uneven = _metadata([4500, 15], [4500, 15])
-    config = _config(min_tokens=15, topk=1)
-    # The generic split alone would let the indexer compact here.
-    assert shardq.build_shardq_split(uneven, config) is not None
+def test_every_rank_takes_the_same_decision(tp_rank):
+    """Ranks must agree on the shared per-request checks."""
+    config = _config()
+    wide = _metadata([4500, 2048], [4500, 2048])
+    assert shardq.build_shardq_split(wide, config) is not None
     assert all(
-        _plan_on_rank(uneven, config, tp_rank, rank) is None for rank in range(WORLD)
-    )
-
-    wide = _metadata([4096, 17], [4096, 17])
-    assert all(
-        _plan_on_rank(wide, _config(min_tokens=17, topk=1), tp_rank, rank) is not None
+        _plan_on_rank(wide, config, tp_rank, rank) is not None
         for rank in range(WORLD)
     )
 
+    narrow = _metadata([4500, 1024], [4500, 1024])
+    assert all(
+        _plan_on_rank(narrow, config, tp_rank, rank) is None for rank in range(WORLD)
+    )
 
-def test_eligibility_rejects_runs_the_builders_read_as_decodes(tp_rank, any_step_size):
-    """The hook turns a generic split down when a request is too narrow: 15
-    tokens over eight chunks leave rank 0 a one-token run."""
-    config = _config(min_tokens=15, topk=1)
+
+def test_width_check_rejects_narrow_runs(tp_rank):
+    """The shared query length must leave every chunk wider than a decode."""
+    split = SimpleNamespace(num_tokens_per_rank=np.ones(1000, dtype=np.int64))
+    config = _config()
+    narrow = _metadata([3500], [3500])
+    assert not dsv41_shardq.dsv41_shardq_eligible(narrow, config, split)
+
+    wide = _metadata([4000], [4000])
+    assert dsv41_shardq.dsv41_shardq_eligible(wide, config, split)
+
+
+def test_eligibility_requires_per_request_tokens(tp_rank):
+    """Short requests are rejected even when the generic split would allow it."""
+    config = _config()
     uneven = _metadata([4500, 15], [4500, 15])
     split = shardq.build_shardq_split(uneven, config)
     assert split is not None
     assert not dsv41_shardq.dsv41_shardq_eligible(uneven, config, split)
 
-    config = _config(min_tokens=17, topk=1)
-    wide = _metadata([4096, 17], [4096, 17])
+    wide = _metadata([4500, 2048], [4500, 2048])
     split = shardq.build_shardq_split(wide, config)
     assert split is not None
     assert dsv41_shardq.dsv41_shardq_eligible(wide, config, split)
