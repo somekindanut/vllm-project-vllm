@@ -1649,7 +1649,10 @@ def test_load_materialize_raises_surfaces_original_error(fs_tier):
 
 
 def test_fs_tier_many_keys(tmp_path):
-    """Test that drain() returns all completed jobs and clears the internal queue."""
+    """Test completion of big (#keys > #threads) jobs. Big jobs exercise thread-pool
+    batching and the test implicitly tests that the batching mechanism doesn't hold
+    up the jobs from completion.
+    """
     tensor = page_aligned_zero_tensor(64, _BLOCK_ELEMENTS)
     mock_view = memoryview(tensor.numpy())
     tier = FileSystemTierManager(
@@ -1661,39 +1664,46 @@ def test_fs_tier_many_keys(tmp_path):
         n_write_threads=3,
     )
 
-    # seed the tier
-    tier.submit_store(
-        make_job(
-            0, [key(i) for i in range(0, 43)], list(range(0, 43)), is_promotion=False
+    try:
+        # seed the tier
+        tier.submit_store(
+            make_job(
+                0,
+                [key(i) for i in range(0, 43)],
+                list(range(0, 43)),
+                is_promotion=False,
+            )
         )
-    )
-    results = drain(tier)
-    assert len(results) == 1
-    assert all(r.success for r in results)
+        results = drain(tier)
+        assert len(results) == 1
+        assert all(r.success for r in results)
 
-    # Test promotion jobs
-    jobs = [
-        # successful promotion job - 14 keys
-        make_job(
-            2, [key(i) for i in range(17, 31)], list(range(17, 31)), is_promotion=True
-        ),
-        # alloc fail promotion
-        TieringTransferJob(
-            kind=JobKind.PROMOTION,
-            job_id=3,
-            req_context=_CTX,
-            keys=[key(32)],
-            alloc_fn=lambda _keys, _positions, _ctx: None,
-        ),
-    ]
-    for job in jobs:
-        tier.submit_load(job)
+        # Test promotion jobs
+        jobs = [
+            # successful promotion job - 14 keys
+            make_job(
+                2,
+                [key(i) for i in range(17, 31)],
+                list(range(17, 31)),
+                is_promotion=True,
+            ),
+            # alloc fail promotion
+            TieringTransferJob(
+                kind=JobKind.PROMOTION,
+                job_id=3,
+                req_context=_CTX,
+                keys=[key(32)],
+                alloc_fn=lambda _keys, _positions, _ctx: None,
+            ),
+        ]
+        for job in jobs:
+            tier.submit_load(job)
 
-    results = sorted(drain(tier), key=lambda r: r.job_id)
-    assert len(results) == 2
-    assert all(r.success for r in results)
-
-    tier.shutdown()
+        results = sorted(drain(tier), key=lambda r: r.job_id)
+        assert len(results) == 2
+        assert all(r.success for r in results)
+    finally:
+        tier.shutdown()
 
 
 class TestBatchPreparation:
