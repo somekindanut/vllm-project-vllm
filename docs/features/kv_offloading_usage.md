@@ -173,6 +173,10 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 
 `FSOffloadingSpec` can publish `BlockStored` KV events (medium `STORAGE`) for blocks it successfully stores. Set `enable_kv_events: true` to opt in. Events are published only when KV cache events are also enabled globally via `--kv-events-config`. Set the optional `locality` key to `LOCAL` or `REMOTE` to describe `root_dir` relative to the publishing vLLM instance. It publishes no `BlockRemoved` events.
 
+## ROCm Host Memory Limit
+
+On ROCm, the amdgpu driver charges every host memory registration, once per registering process, against a node-wide limit of about `RAM - RAM/64 - 1.5 GiB`. With the replicated layout every local worker registers the shared region, so the charge is `local_world_size` times the region. `CPUOffloadingSpec` uses the shared region only when that charge, for all DP engines, fits after leaving 10 GiB per worker for its other host allocations, only when all workers are on one node and not placed by the Ray executor (which can span nodes vLLM sees as one), and only when `/dev/shm` can hold the regions; otherwise it falls back to a private buffer per worker (no deduplication) and logs the largest `cpu_bytes_to_use` that fits (as a number of offloaded blocks when the tier is sized by `default_num_blocks`, in which case the private buffers keep the host memory the shared region would have used). `TieringOffloadingSpec` counts only the DP engines on its node (`--data-parallel-size-local`; with the Ray backend, the head node's value), has no fallback, and fails at startup instead. Neither spec counts other vLLM instances on the node, and `TieringOffloadingSpec` also misses external-LB DP ranks, so leave room for them in `cpu_bytes_to_use`. `TieringOffloadingSpec` always uses `/dev/shm`, so containers need a large enough `--shm-size`. Booting with `amdgpu.no_system_mem_limit=1` lifts the limit for every process on the node.
+
 ## `kv_connector_extra_config` Reference
 
 | Key | Required | Default | Scope | Notes |
