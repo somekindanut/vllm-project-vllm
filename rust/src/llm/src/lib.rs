@@ -40,7 +40,7 @@ pub use output::{
     CollectedGenerateOutput, FinishReason, GenerateOutput, GenerateOutputStream,
     GenerateOutputStreamExt, GeneratePromptInfo, PromptCacheUsage, TokenUsage,
 };
-pub use request::{GenerateRequest, StopStrings};
+pub use request::{GenerateRequest, PreExpandedMediaItem, StopStrings};
 pub use request_metrics::{RequestTimestamps, current_unix_timestamp_secs};
 pub use vllm_engine_core_client::NotReady;
 pub use vllm_engine_core_client::protocol::logprobs::{Logprobs, PositionLogprobs, TokenLogprob};
@@ -65,8 +65,11 @@ pub struct LlmInfo {
     /// Effective context length, after the engine auto-fitted its KV cache.
     pub max_model_len: u32,
     /// Effective model dtype, used to encode multimodal tensors. `None` when
-    /// it is not reported, which disables multimodal inputs.
+    /// it is not reported, which disables preprocessed multimodal tensors.
     pub model_dtype: Option<ModelDtype>,
+    /// Whether this [`Llm`] accepts pre-expanded raw media items instead of
+    /// preprocessed pixel tensors (for example, a remote gRPC client).
+    pub prefers_pre_expanded_raw_media: bool,
     /// Whether the engine was started with LoRA support.
     pub supports_lora: bool,
     /// Whether the engine accepts placeholder metadata without embedding tensors.
@@ -201,6 +204,7 @@ impl EngineCoreLlm {
         let info = LlmInfo {
             max_model_len: client.max_model_len(),
             model_dtype: Some(client.model_dtype()),
+            prefers_pre_expanded_raw_media: false,
             supports_lora: client.ready_response().supports_lora,
             allow_missing_mm_embeddings: client.ready_response().allow_missing_mm_embeddings,
             is_kv_consumer: client.ready_response().is_kv_consumer,

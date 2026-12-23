@@ -138,6 +138,28 @@ fn square_pad(img: &RgbImage) -> RgbImage {
     padded
 }
 
+/// The sliding-window patches of an image, in reading order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PatchGrid {
+    pub patches: usize,
+    /// Patches per row of the grid.
+    pub columns: usize,
+}
+
+impl PatchGrid {
+    /// Per-patch 0/1 flags: 1 = a `<patch_newline>` token follows the patch,
+    /// which is every row's last patch but the image's last.
+    pub(crate) fn newline_mask(self) -> Vec<u32> {
+        let mut mask: Vec<u32> = (1..=self.patches)
+            .map(|patch| u32::from(patch.is_multiple_of(self.columns)))
+            .collect();
+        if let Some(last) = mask.last_mut() {
+            *last = 0;
+        }
+        mask
+    }
+}
+
 /// Reference `Image.crop`: the part of the window outside the image is black.
 fn crop_window(img: &RgbImage, (x, y, width, height): Window) -> RgbImage {
     let mut patch = RgbImage::new(width, height);
@@ -199,19 +221,40 @@ impl Step3VLProcessor {
         }
     }
 
-    /// Reference `ImagePatcher.get_num_patches`: (patch count, newline count).
-    fn get_num_patches(&self, width: u32, height: u32) -> (usize, usize) {
+    /// The patches [`Self::patch_one`] cuts from an image of `width` x
+    /// `height`, from the size alone.
+    pub(crate) fn patch_grid(&self, width: u32, height: u32) -> PatchGrid {
         let (width, height) = get_image_size_for_padding(width, height);
         let (width, height) = get_image_size_for_preprocess(width, height);
         let window_size = determine_window_size(width.max(height), width.min(height));
         if window_size == 0 || !self.enable_patch {
-            return (0, 0);
+            return PatchGrid::default();
         }
         let (width, height) = get_image_size_for_crop(width, height, window_size);
         let (windows, x_num, _y_num) = slide_window(width, height, window_size);
-        let n = windows.len();
-        let mut full_rows = (n - 1) / x_num as usize + 1;
-        if n % x_num as usize == 0 {
+        PatchGrid {
+            patches: windows.len(),
+            columns: x_num as usize,
+        }
+    }
+
+    /// The encoder features of an image with `patches` window patches: the
+    /// global view's and each patch's.
+    pub(crate) fn feature_tokens(&self, patches: usize) -> usize {
+        self.num_image_feature_size + self.num_patch_feature_size * patches
+    }
+
+    /// Reference `ImagePatcher.get_num_patches`: (patch count, newline count).
+    fn get_num_patches(&self, width: u32, height: u32) -> (usize, usize) {
+        let PatchGrid {
+            patches: n,
+            columns,
+        } = self.patch_grid(width, height);
+        if n == 0 {
+            return (0, 0);
+        }
+        let mut full_rows = (n - 1) / columns + 1;
+        if n.is_multiple_of(columns) {
             full_rows -= 1;
         }
         (n, full_rows)
@@ -273,17 +316,15 @@ impl Step3VLProcessor {
         };
 
         let (windows, x_num, _y_num) = slide_window(crop_width, crop_height, window_size);
-        let mut patches = Vec::with_capacity(windows.len());
-        let mut newline_mask = vec![0u32; windows.len()];
-        for (patch_id, &window) in windows.iter().enumerate() {
-            patches.push(crop_window(&img_for_crop, window));
-            if (patch_id as u32 + 1).is_multiple_of(x_num) {
-                newline_mask[patch_id] = 1;
-            }
+        let patches = windows
+            .iter()
+            .map(|&window| crop_window(&img_for_crop, window))
+            .collect::<Vec<_>>();
+        let newline_mask = PatchGrid {
+            patches: windows.len(),
+            columns: x_num as usize,
         }
-        if let Some(last) = newline_mask.last_mut() {
-            *last = 0;
-        }
+        .newline_mask();
 
         Ok(PatchedImage {
             global,
@@ -346,9 +387,7 @@ impl VisionPreProcessor for Step3VLProcessor {
 
             num_patches.push(patched.patches.len() as i64);
             newline_mask.extend_from_slice(&patched.newline_mask);
-            feature_token_counts.push(
-                self.num_image_feature_size + self.num_patch_feature_size * patched.patches.len(),
-            );
+            feature_token_counts.push(self.feature_tokens(patched.patches.len()));
             item_sizes.push((image.width(), image.height()));
         }
 
@@ -505,6 +544,28 @@ mod tests {
         let patched = processor.patch_one(&solid(400, 300)).unwrap();
         assert!(patched.patches.is_empty());
         assert!(patched.newline_mask.is_empty());
+    }
+
+    /// The grid planned from a size alone is the one cutting the image makes.
+    #[test]
+    fn patch_grid_matches_the_cut_patches() {
+        let processor = Step3VLProcessor::new();
+        for (width, height) in [
+            (504, 1008),
+            (1008, 1008),
+            (400, 300),
+            (2000, 700),
+            (333, 1000),
+            (20, 400),
+        ] {
+            let patched = processor.patch_one(&solid(width, height)).unwrap();
+            let grid = processor.patch_grid(width, height);
+            assert_eq!(
+                (grid.patches, grid.newline_mask()),
+                (patched.patches.len(), patched.newline_mask),
+                "{width}x{height}"
+            );
+        }
     }
 
     #[test]

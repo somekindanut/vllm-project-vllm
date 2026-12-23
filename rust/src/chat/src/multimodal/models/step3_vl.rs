@@ -20,10 +20,58 @@ use llm_multimodal::{
     PreProcessorConfig, PreprocessedEncoderInputs, PromptReplacement, TokenId, VisionPreProcessor,
 };
 
-use self::processor::Step3VLProcessor;
+use self::processor::{PatchGrid, Step3VLProcessor};
+use crate::error::Result;
+use crate::multimodal::plan::{BatchLayout, ImagePlanner, ItemPlan, MediaInfo, PlannerParts};
 use crate::multimodal::registry::ModelMetadataExt;
 
 mod processor;
+
+/// Plans Step3-VL images from the window patches their sizes cut, the
+/// `num_patches` and `patch_newline_mask` the replacements read.
+pub(super) struct Step3VLPlanner {
+    parts: PlannerParts,
+    processor: Step3VLProcessor,
+}
+
+impl Step3VLPlanner {
+    pub(super) fn build(parts: PlannerParts) -> Box<dyn ImagePlanner> {
+        let processor = Step3VLProcessor::from_preprocessor_config(&parts.preprocessor_config);
+        Box::new(Self { parts, processor })
+    }
+}
+
+impl ImagePlanner for Step3VLPlanner {
+    /// The processor sizes every image on its own, whatever the budget.
+    fn plan(&self, images: &[MediaInfo], _budget: Option<usize>) -> Result<Vec<ItemPlan>> {
+        let grids: Vec<PatchGrid> = images
+            .iter()
+            .map(|image| self.processor.patch_grid(image.width, image.height))
+            .collect();
+        let num_patches = grids.iter().map(|grid| grid.patches as i64).collect();
+        let newline_mask: Vec<u32> = grids.iter().flat_map(|grid| grid.newline_mask()).collect();
+        self.parts.plan_layout(BatchLayout {
+            feature_token_counts: grids
+                .iter()
+                .map(|grid| self.processor.feature_tokens(grid.patches))
+                .collect(),
+            item_sizes: images.iter().map(|image| (image.width, image.height)).collect(),
+            model_specific: HashMap::from([
+                (
+                    "num_patches".to_string(),
+                    ModelSpecificValue::int_1d(num_patches),
+                ),
+                (
+                    "patch_newline_mask".to_string(),
+                    ModelSpecificValue::UintTensor {
+                        shape: vec![newline_mask.len()],
+                        data: newline_mask,
+                    },
+                ),
+            ]),
+        })
+    }
+}
 
 pub(super) struct Step3VLVisionSpec;
 
