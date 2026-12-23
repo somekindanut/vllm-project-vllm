@@ -803,6 +803,7 @@ def qsa_sparse_paged_attention(
     output_gate: torch.Tensor,
     positions: torch.Tensor,
     compress_ratio: int,
+    unsharded_rows: int | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
 
@@ -910,6 +911,7 @@ def qsa_sparse_paged_attention(
         output_scale,
         positions=positions,
         compress_ratio=compress_ratio,
+        unsharded_rows=unsharded_rows,
     )
 
 
@@ -928,6 +930,7 @@ def _qsa_sparse_paged_splitk(
     *,
     positions: torch.Tensor,
     compress_ratio: int,
+    unsharded_rows: int | None = None,
 ) -> torch.Tensor:
     """The split-K kernel (and merge) at _select_config's config."""
     is_fp8 = k_cache.dtype != torch.bfloat16
@@ -935,8 +938,11 @@ def _qsa_sparse_paged_splitk(
     block_m = triton.next_power_of_2(group_size)
     block_topk = indices.shape[1]
     selection_width = qsa_selection_width(block_topk, compress_ratio)
+    # Preserve the tile size and reduction order across the 2048-program
+    # boundary. Only the configuration uses the original row count.
+    config_rows = unsharded_rows if unsharded_rows is not None else q.shape[0]
     block_n, partial_warps, num_tiles, num_splits = _select_config(
-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
+        config_rows, k_cache.shape[2], use_prefill_config, selection_width, is_fp8
     )
 
     # Split=1 writes output directly and compiles out all workspace accesses.
@@ -1028,6 +1034,7 @@ def warmup_qsa_sparse_paged_attention(
     num_query_heads: int,
     block_topk: int,
     compress_ratio: int,
+    prefill_min_rows: int | None = None,
 ) -> tuple[tuple[int | str, ...], ...]:
     """Warm split-K/merge, or the Blackwell FP8 kernel where it runs."""
     selection_width = qsa_selection_width(block_topk, compress_ratio)
@@ -1054,13 +1061,14 @@ def warmup_qsa_sparse_paged_attention(
     group_size = num_query_heads // num_kv_heads
     block_m = triton.next_power_of_2(group_size)
 
-    # Every config the dispatch can pick for this group size.
+    # Grouped prefill selects on the original batch size, before sharding.
+    modes = (False, True) if prefill_min_rows is None else (True,)
     profiles = {
         _select_config(
             num_rows, num_kv_heads, use_prefill_config, selection_width, is_fp8
         )
-        for num_rows in range(1, 8193)
-        for use_prefill_config in (False, True)
+        for num_rows in range(prefill_min_rows or 1, 8193)
+        for use_prefill_config in modes
     }
 
     # Preserve stride specialization. Batch and cache-pool sizes are runtime
