@@ -39,7 +39,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     is_mamba_prefill_checkpoint_valid,
 )
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -790,6 +790,155 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         expected_mamba_cached=(96, 128),
     ),
 )
+
+
+def test_running_spec_decode_does_not_starve_mamba_prefill(tmp_path):
+    """ReplaySSM + DFlash can make one Mamba block equal the token budget.
+
+    A running spec decode then leaves less than one block for waiting prefills.
+    """
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt", '
+        '"max_position_embeddings": 8192}'
+    )
+    block_size = 2048
+    num_spec_tokens = 7
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_seqs=8,
+        max_num_batched_tokens=block_size,
+        max_model_len=8192,
+        enable_prefix_caching=True,
+        block_size=block_size,
+        num_speculative_tokens=num_spec_tokens,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(
+                block_size=block_size,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+            ),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+        ),
+    )
+    requests = create_requests(
+        num_requests=8,
+        num_tokens=block_size,
+        block_size=block_size,
+        max_tokens=64,
+    )
+    for request in requests:
+        scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {requests[0].request_id: block_size}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=[requests[0].request_id],
+            sampled_token_ids=[[100]],
+        ),
+    )
+    scheduler.update_draft_token_ids(
+        DraftTokenIds(
+            [requests[0].request_id],
+            [list(range(1, num_spec_tokens + 1))],
+        )
+    )
+
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens == {
+        requests[0].request_id: 1 + num_spec_tokens,
+        requests[1].request_id: block_size - (1 + num_spec_tokens),
+    }
+    assert scheduler.get_request_counts() == (2, 6)
+
+
+def test_decode_leaves_sub_block_budget_only_for_first_mamba_prefill(tmp_path):
+    """A waiting prefill may use leftover budget, but later ones stay aligned."""
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt", '
+        '"max_position_embeddings": 8192}'
+    )
+    block_size = 512
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_seqs=8,
+        max_num_batched_tokens=2048,
+        max_model_len=8192,
+        enable_prefix_caching=True,
+        block_size=block_size,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(
+                block_size=block_size,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+            ),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+        ),
+    )
+    init_none_hash(sha256)
+    decode_req = make_request(
+        "decode",
+        [0] * block_size,
+        block_size,
+        sha256,
+        sampling_params=SamplingParams(max_tokens=64),
+    )
+    scheduler.add_request(decode_req)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {decode_req.request_id: block_size}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=[decode_req.request_id],
+            sampled_token_ids=[[200]],
+        ),
+    )
+
+    prompts = [
+        make_request(
+            f"prompt-{i}",
+            [i + 1] * 2000,
+            block_size,
+            sha256,
+            sampling_params=SamplingParams(max_tokens=64),
+        )
+        for i in range(2)
+    ]
+    for prompt in prompts:
+        scheduler.add_request(prompt)
+
+    chunks: dict[str, list[tuple[int, int]]] = {
+        prompt.request_id: [] for prompt in prompts
+    }
+    for _ in range(16):
+        if all(prompt.num_output_tokens for prompt in prompts):
+            break
+        out = scheduler.schedule()
+        req_ids = list(out.num_scheduled_tokens)
+        sampled_token_ids = []
+        for req_id, num_tokens in out.num_scheduled_tokens.items():
+            request = scheduler.requests[req_id]
+            end = request.num_computed_tokens
+            if req_id in chunks and request.num_output_tokens == 0:
+                chunks[req_id].append((end - num_tokens, end))
+            sampled_token_ids.append([123] if end >= request.num_tokens else [])
+        scheduler.update_from_output(
+            out,
+            ModelRunnerOutput(
+                req_ids=req_ids,
+                sampled_token_ids=sampled_token_ids,
+            ),
+        )
+
+    assert all(prompt.num_output_tokens for prompt in prompts)
+    assert chunks == {
+        prompt.request_id: [(0, 1536), (1536, 2000)] for prompt in prompts
+    }
 
 
 @pytest.fixture(scope="module")
