@@ -42,6 +42,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
@@ -1125,7 +1126,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
 
         next_n = self.num_speculative_tokens + 1
-        self.decode_threshold = next_n
+        # Match SWA/ShardQ's decode boundary, including drafter extra slots.
+        self.decode_threshold = max_decode_query_len(self.vllm_config)
         self.reorder_batch_threshold = None
         self.use_flattening = _use_flattening(self.vllm_config)
         self.supports_varlen = _supports_varlen_paged_mqa_logits()
@@ -1171,7 +1173,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         )
         self.arange_buffer = torch.arange(
             max(
-                scheduler_config.max_num_seqs * next_n,
+                scheduler_config.max_num_seqs * self.decode_threshold,
                 scheduler_config.max_num_batched_tokens,
             ),
             dtype=torch.int32,
@@ -1186,7 +1188,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # Only decode tokens are expanded: at most next_n per request. Allocated
         # after the memory profile, so it must not scale with the token budget.
         max_decode_tokens = min(
-            scheduler_config.max_num_seqs * next_n,
+            scheduler_config.max_num_seqs * self.decode_threshold,
             scheduler_config.max_num_batched_tokens,
         )
         self.expanded_block_table_buffer = torch.zeros(

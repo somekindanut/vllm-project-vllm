@@ -100,26 +100,12 @@ class DSV41ShardQ:
         return replay_start.index_select(0, self.run_req)
 
 
-# V4.1 ShardQ eligibility heuristics. The public step floor remains
-# sparse_mla_shard_q_min_tokens (default 1024); these tighter values stay
-# internal to V4.1. On the TP8 Marlin/EP/FULL_DECODE_ONLY/prefix-caching
-# baseline ordinary prefill below 32K regresses, while 32K+ chunks benefit,
-# so the default internal step floor is 32768.
-DSV41_SHARDQ_DEFAULT_STEP_TOKENS = 32768
-SHARDQ_MIN_REQUEST_TOKENS = 2048
+# V4.1 ShardQ eligibility: only prefill requests already at 32K+ context use
+# ShardQ, since ordinary prefill below 32K regressed on the TP8 Marlin/EP/
+# FULL_DECODE_ONLY/prefix-caching baseline. The public
+# sparse_mla_shard_q_min_tokens remains the generic step floor.
 SHARDQ_LONG_CONTEXT_MIN_SEQ = 32768
-SHARDQ_LONG_CONTEXT_MIN_TOKENS = 1024
-
-
-def _dsv41_shardq_step_tokens(vllm_config: "VllmConfig") -> int:
-    """V4.1's internal step floor; tests may override it without a public field."""
-    return int(
-        getattr(
-            vllm_config,
-            "_dsv41_shardq_step_tokens",
-            DSV41_SHARDQ_DEFAULT_STEP_TOKENS,
-        )
-    )
+SHARDQ_LONG_CONTEXT_MIN_QUERY_TOKENS = 1024
 
 
 def dsv41_shardq_eligible(
@@ -135,15 +121,9 @@ def dsv41_shardq_eligible(
     the step's shared query lengths, so every TP rank reaches the same
     decision and no rank can stay behind while its peers exchange.
 
-    Every prefill request must pass that width check. Long-context requests
-    (sequence length >= 32K) must contribute at least 1024 query tokens; all
-    other requests must contribute at least 2048. A normal or mixed step also
-    needs max(sparse_mla_shard_q_min_tokens, V4.1's internal step floor) tokens.
-    A step made entirely of long-context requests may use the lower floor
-    max(sparse_mla_shard_q_min_tokens, 1024) instead. Raising the public
-    ``sparse_mla_shard_q_min_tokens`` therefore also blocks shorter long-context
-    tail chunks; lowering it below 1024 does not lower the V4.1 normal-batch
-    floor.
+    Every prefill request must have reached 32K context and contribute at
+    least 1024 query tokens. The public ``sparse_mla_shard_q_min_tokens``
+    remains the generic minimum step-token floor.
     """
     max_decode = max_decode_query_len(vllm_config)
     num_chunks = 2 * int(split.num_tokens_per_rank.size)
@@ -160,20 +140,12 @@ def dsv41_shardq_eligible(
     seq_lens = cm.seq_lens_cpu_upper_bound
     assert seq_lens is not None
     prefill_seq_lens = seq_lens[num_decodes : cm.num_reqs].numpy()
-    is_long_context = prefill_seq_lens >= SHARDQ_LONG_CONTEXT_MIN_SEQ
-    min_request_tokens = np.where(
-        is_long_context,
-        SHARDQ_LONG_CONTEXT_MIN_TOKENS,
-        SHARDQ_MIN_REQUEST_TOKENS,
-    )
-    if (prefill_lens < min_request_tokens).any():
+    if (prefill_seq_lens < SHARDQ_LONG_CONTEXT_MIN_SEQ).any():
+        return False
+    if (prefill_lens < SHARDQ_LONG_CONTEXT_MIN_QUERY_TOKENS).any():
         return False
     public_min_tokens = vllm_config.attention_config.sparse_mla_shard_q_min_tokens
-    if is_long_context.all():
-        step_tokens = max(public_min_tokens, SHARDQ_LONG_CONTEXT_MIN_TOKENS)
-    else:
-        step_tokens = max(public_min_tokens, _dsv41_shardq_step_tokens(vllm_config))
-    return num_prefill_tokens >= step_tokens
+    return num_prefill_tokens >= public_min_tokens
 
 
 def build_dsv41_shardq(

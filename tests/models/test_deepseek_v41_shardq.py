@@ -18,13 +18,7 @@ WORLD = 4
 CPU = torch.device("cpu")
 
 
-def _config(
-    min_tokens: int = 1024,
-    topk: int = 512,
-    num_spec: int = 0,
-    *,
-    step_tokens: int = dsv41_shardq.DSV41_SHARDQ_DEFAULT_STEP_TOKENS,
-):
+def _config(min_tokens: int = 1024, topk: int = 512, num_spec: int = 0):
     speculative_config = (
         SimpleNamespace(
             num_speculative_tokens=num_spec,
@@ -49,7 +43,6 @@ def _config(
             max_prefill_cudagraph_capture_tokens=None,
             max_cudagraph_capture_size=None,
         ),
-        _dsv41_shardq_step_tokens=step_tokens,
     )
 
 
@@ -82,10 +75,10 @@ def _metadata(seq_lens, query_lens):
 
 def test_runs_follow_zigzag_chunks(tp_rank):
     """A rank's zigzag chunks become two prefill runs ending at their tokens."""
-    seq_len = 8192
-    cm = _metadata([seq_len], [seq_len])
-    config = _config(step_tokens=8192)
-    plan = dsv41_shardq.build_dsv41_shardq(cm, config, CPU)
+    seq_len = 32768
+    query_len = 8192
+    cm = _metadata([seq_len], [query_len])
+    plan = dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU)
     assert plan is not None
     sharded = plan.sharded_cm
 
@@ -94,7 +87,7 @@ def test_runs_follow_zigzag_chunks(tp_rank):
     assert sharded.num_reqs == 2
     assert sharded.num_actual_tokens == 2048
     assert sharded.max_query_len == 1024
-    assert sharded.seq_lens.tolist() == [2048, 7168]
+    assert sharded.seq_lens.tolist() == [26624, 31744]
     assert sharded.query_start_loc.tolist() == [0, 1024, 2048]
 
     expected = np.r_[np.arange(1024, 2048), np.arange(6144, 7168)]
@@ -103,10 +96,10 @@ def test_runs_follow_zigzag_chunks(tp_rank):
     )
     # The exchange metadata carries the whole step's tokens grouped by rank.
     assert plan.exchange.num_decode_tokens == 0
-    assert sum(plan.exchange.num_tokens_per_rank) == seq_len
-    assert plan.exchange.token_ids.numel() == seq_len
+    assert sum(plan.exchange.num_tokens_per_rank) == query_len
+    assert plan.exchange.token_ids.numel() == query_len
     # Every builder builds its own plan for the same step.
-    again = dsv41_shardq.build_dsv41_shardq(cm, config, CPU)
+    again = dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU)
     assert again is not None and again is not plan
     np.testing.assert_array_equal(
         again.sharded_cm.slot_mapping.numpy(), sharded.slot_mapping.numpy()
@@ -115,12 +108,12 @@ def test_runs_follow_zigzag_chunks(tp_rank):
 
 def test_decode_prefix_stays_head_sharded(tp_rank):
     """Decode tokens stay in place; only the post-decode tokens are split."""
-    cm = _metadata([1, 4096], [1, 4096])
-    plan = dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=4096), CPU)
+    cm = _metadata([1, 32768], [1, 4096])
+    plan = dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU)
     assert plan is not None
     assert plan.exchange.num_decode_tokens == 1
     # Rank 1 owns chunks 1 and 6 of the second request's eight chunks.
-    assert plan.sharded_cm.seq_lens.tolist() == [1024, 3584]
+    assert plan.sharded_cm.seq_lens.tolist() == [29696, 32256]
     assert plan.sharded_cm.query_start_loc.tolist() == [0, 512, 1024]
 
 
@@ -144,22 +137,27 @@ def test_16384_ordinary_step_stays_head_sharded(tp_rank):
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
 
-def test_step_at_min_tokens_splits(tp_rank):
-    """A two-request ordinary step at the 32768 internal floor reaches ShardQ."""
+def test_two_16k_ordinary_requests_stay_head_sharded(tp_rank):
+    """A step made of two 16K requests is still below the 32K context floor."""
     cm = _metadata([16384, 16384], [16384, 16384])
+    assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
+
+
+def test_multiple_long_context_requests_split(tp_rank):
+    """Multiple 32K-context requests can split together."""
+    cm = _metadata([32768, 32768], [1024, 1024])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is not None
 
 
 def test_small_requests_in_a_big_batch_stay_head_sharded(tp_rank):
-    """A batch can clear the step-size gate with requests that are each too
-    small to amortize the exchanges; the per-request floor keeps it off."""
+    """A batch with short requests stays head-sharded even when the step is large."""
     cm = _metadata([512] * 8, [512] * 8)
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
-    cm = _metadata([16384, 16384, 512], [16384, 16384, 512])
+    cm = _metadata([32768, 32768, 512], [1024, 1024, 512])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
-    cm = _metadata([16384, 16384], [16384, 16384])
+    cm = _metadata([32768, 32768], [1024, 1024])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is not None
 
 
@@ -169,10 +167,6 @@ def test_long_context_tail_chunk_still_splits(tp_rank):
     plan = dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU)
     assert plan is not None
     assert plan.exchange.num_decode_tokens == 0
-    assert (
-        dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=65536), CPU)
-        is not None
-    )
 
 
 def test_long_context_tiny_tail_stays_head_sharded(tp_rank):
@@ -192,42 +186,26 @@ def test_long_context_tail_blocked_by_raised_public_min_tokens(tp_rank):
 
 
 def test_long_context_short_chunk_does_not_drag_short_prefills(tp_rank):
-    """A long context that this step barely extends must not enable ShardQ
-    on the short prefills that make up the rest of the batch."""
+    """A mixed long/short batch stays head-sharded."""
     cm = _metadata([33000, 1008], [16, 1008])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
     cm = _metadata([33000, 1008], [1024, 1008])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
 
-
-def test_mixed_long_context_step_follows_the_step_threshold(tp_rank):
-    """A long tail beside a 2048-token request is gated by the step floor."""
     cm = _metadata([33000, 1008], [1024, 2048])
-    assert (
-        dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=3072), CPU)
-        is not None
-    )
-    assert (
-        dsv41_shardq.build_dsv41_shardq(cm, _config(step_tokens=4096), CPU) is None
-    )
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is None
-    assert (
-        dsv41_shardq.build_dsv41_shardq(cm, _config(min_tokens=4096), CPU) is None
-    )
 
 
-def test_public_min_tokens_below_1024_does_not_lower_v41_step(tp_rank):
-    """Lowering the public floor does not lower V4.1's normal-batch floor."""
-    cm = _metadata([2048], [2048])
+def test_public_min_tokens_cannot_override_long_context_query_floor(tp_rank):
+    """Lowering the public floor does not lower the 1024 query-token floor."""
+    short = _metadata([32768], [512])
     assert (
-        dsv41_shardq.build_dsv41_shardq(cm, _config(min_tokens=512), CPU) is None
+        dsv41_shardq.build_dsv41_shardq(short, _config(min_tokens=512), CPU) is None
     )
+    wide = _metadata([32768], [1024])
     assert (
-        dsv41_shardq.build_dsv41_shardq(
-            cm, _config(min_tokens=512, step_tokens=1024), CPU
-        )
-        is not None
+        dsv41_shardq.build_dsv41_shardq(wide, _config(min_tokens=512), CPU) is not None
     )
 
 
@@ -264,17 +242,64 @@ def test_spec_decode_extra_slots_use_the_shared_decode_boundary(tp_rank):
     assert dsv41_shardq.build_dsv41_shardq(cm, config, CPU) is not None
 
 
+def test_indexer_uses_the_shared_decode_boundary(monkeypatch, tp_rank):
+    """The indexer builder must classify drafter extra-slot rows like ShardQ."""
+    from vllm.v1.attention.backend import max_decode_query_len
+    from vllm.v1.attention.backends.mla import indexer as indexer_mod
+    from vllm.v1.attention.backends.utils import split_decodes_and_prefills
+
+    config = _config(min_tokens=1024, topk=512, num_spec=1)
+    config.speculative_config.enable_adaptive_verification = False
+    config.num_speculative_tokens = 1
+    config.scheduler_config = SimpleNamespace(
+        max_num_batched_tokens=16384, max_num_seqs=16
+    )
+    config.parallel_config = SimpleNamespace(
+        decode_context_parallel_size=1,
+        prefill_context_parallel_size=1,
+        cp_kv_cache_interleave_size=1,
+    )
+    config.attention_config.sparse_mla_prefill_workspace_factor = 5
+    config.attention_config.resolve_indexer_kv_dtype = lambda _: "fp8"
+    config.model_config.max_model_len = 32768
+    config.model_config.hf_text_config.index_n_heads = 0
+    config.model_config.hf_text_config.index_head_dim = 0
+    config.compilation_config.static_forward_context = {}
+    monkeypatch.setattr(indexer_mod, "num_compute_units", lambda *args: 1)
+    monkeypatch.setattr(
+        indexer_mod, "use_fused_mqa_topk", lambda *args, **kwargs: False
+    )
+    builder = indexer_mod.DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=SimpleNamespace(tokens_per_state=1),
+        layer_names=["indexer"],
+        vllm_config=config,
+        device=CPU,
+        block_table_width=16,
+    )
+    cm = _metadata([32768, 32768], [3, 4096])
+    split = shardq.build_shardq_split(cm, config)
+    assert split is not None
+    assert split.num_decode_tokens == 3
+    assert builder.decode_threshold == max_decode_query_len(config) == 3
+    assert split_decodes_and_prefills(
+        cm,
+        decode_threshold=builder.decode_threshold,
+        require_uniform=not (builder.use_flattening or builder.supports_varlen),
+        treat_short_extends_as_decodes=True,
+    ) == (1, 1, 3, 4096)
+
+
 def test_every_rank_takes_the_same_decision(tp_rank):
     """Ranks must agree on the shared per-request checks."""
-    config = _config(step_tokens=3072)
-    wide = _metadata([4500, 2048], [4500, 2048])
+    config = _config()
+    wide = _metadata([32768, 32768], [8192, 2048])
     assert shardq.build_shardq_split(wide, config) is not None
     assert all(
         _plan_on_rank(wide, config, tp_rank, rank) is not None
         for rank in range(WORLD)
     )
 
-    narrow = _metadata([4500, 1024], [4500, 1024])
+    narrow = _metadata([32768, 32768], [8192, 512])
     assert all(
         _plan_on_rank(narrow, config, tp_rank, rank) is None for rank in range(WORLD)
     )
@@ -284,23 +309,23 @@ def test_width_check_rejects_narrow_runs(tp_rank):
     """Use a synthetic large TP to isolate the shared width formula; at TP=4
     the per-request floors normally reject narrow runs first."""
     split = SimpleNamespace(num_tokens_per_rank=np.ones(1000, dtype=np.int64))
-    config = _config(step_tokens=3072)
-    narrow = _metadata([3500], [3500])
+    config = _config()
+    narrow = _metadata([32768], [3500])
     assert not dsv41_shardq.dsv41_shardq_eligible(narrow, config, split)
 
-    wide = _metadata([4000], [4000])
+    wide = _metadata([32768], [4000])
     assert dsv41_shardq.dsv41_shardq_eligible(wide, config, split)
 
 
-def test_eligibility_requires_per_request_tokens(tp_rank):
-    """Short requests are rejected even when the generic split would allow it."""
-    config = _config(step_tokens=3072)
-    uneven = _metadata([4500, 15], [4500, 15])
+def test_eligibility_requires_long_context_requests(tp_rank):
+    """A short-context request in the step rejects ShardQ."""
+    config = _config()
+    uneven = _metadata([32768, 1008], [1024, 2048])
     split = shardq.build_shardq_split(uneven, config)
     assert split is not None
     assert not dsv41_shardq.dsv41_shardq_eligible(uneven, config, split)
 
-    wide = _metadata([4500, 2048], [4500, 2048])
+    wide = _metadata([32768, 32768], [1024, 2048])
     split = shardq.build_shardq_split(wide, config)
     assert split is not None
     assert dsv41_shardq.dsv41_shardq_eligible(wide, config, split)
