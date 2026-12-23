@@ -28,6 +28,8 @@ use thiserror_ext::AsReport as _;
 use tracing::error;
 use vllm_tracing::LogLevel;
 
+#[cfg(feature = "bench")]
+pub use crate::bench::BenchCommand;
 use crate::command::{Cli, Command};
 #[cfg(feature = "frontend")]
 pub use crate::frontend::{ListenerArgs, ServerArgs, StructuredOutputsConfig};
