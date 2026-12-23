@@ -255,8 +255,8 @@ def _decode_metadata(case, rows, ratio, query_lens, world=1, rank=0):
 def _prefill_metadata(
     case, rows, ratio, chunk_bounds, query_start_loc, gather_rows, gather, split=None
 ):
-    """`split`: (ShardQ split, this rank's token indices) when `rows` and
-    the bounds are a rank's tokens, numbered compactly."""
+    """`split`: this rank's ShardQ batch when `rows` and the bounds are its
+    tokens, numbered compactly."""
     chunks = []
     for req_lo, req_hi, t0, t1 in chunk_bounds:
         ends = torch.tensor(
@@ -297,12 +297,8 @@ def _prefill_metadata(
         num_decode_tokens=0,
         num_prefills=len(case.seq_lens),
         num_prefill_tokens=len(rows),
-        prefill=types.SimpleNamespace(
-            chunks=chunks,
-            shardq_split=split and split[0],
-            shardq_gather_indices=split and split[1],
-            shardq_rows=None,
-        ),
+        prefill=types.SimpleNamespace(chunks=chunks),
+        attention_pcp=split,
         prefill_plans=plans,
         gather_launches=plan_gather_launches(chunks, plans, gather_rows),
     )
@@ -825,7 +821,7 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
     select what the replicated run selects for them, and the exchange puts
     every row back in token order. Rows compare as sets: the top-k order
     within a row depends on the batch shape."""
-    from vllm.v1.attention.ops.shardq import ShardQSplit, zigzag_split
+    from vllm.v1.attention.ops.pcp import zigzag_partition
 
     set_random_seed(0)
     # The first request is too short to reach every rank.
@@ -841,12 +837,13 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
     query_start_loc = [0, *itertools.accumulate(new_tokens)]
     q, q_scale, weights, _ = _queries(num_rows)
     hidden = torch.empty(num_rows, 1, device=DEVICE)
-    token_ids, counts = zigzag_split(np.array(new_tokens), world)
-    split = ShardQSplit(0, token_ids, counts)
+    partition = zigzag_partition(np.array(new_tokens), world)
+    token_ids = partition.token_ids(np.asarray(query_start_loc))
+    counts = partition.token_counts
 
     def layers(tokens, pool):
         """The three layers over `tokens` (all rows when None)."""
-        meta_rows, bounds, qsl, shardq = rows, chunk_bounds, query_start_loc, None
+        meta_rows, bounds, qsl, batch = rows, chunk_bounds, query_start_loc, None
         if tokens is not None:
             meta_rows = [rows[t] for t in tokens]
             compact = np.searchsorted(tokens, [b[2:] for b in chunk_bounds])
@@ -856,11 +853,17 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
                 if t1 > t0
             ]
             qsl = np.searchsorted(tokens, query_start_loc).tolist()
-            shardq = (split, torch.from_numpy(tokens).to(DEVICE))
+            # What the layers read of this rank's attention PCP batch.
+            batch = types.SimpleNamespace(
+                num_decode_tokens=0,
+                num_tokens_per_rank=counts.tolist(),
+                token_ids=torch.from_numpy(token_ids).to(DEVICE),
+                query_rows=torch.from_numpy(tokens).to(DEVICE),
+            )
 
         def run(op, ratio, *args, **kwargs):
             metadata = _prefill_metadata(
-                case, meta_rows, ratio, bounds, qsl, 128, gather, shardq
+                case, meta_rows, ratio, bounds, qsl, 128, gather, batch
             )
             _forward_context(monkeypatch, metadata)
             out = torch.full((num_rows, TOPK), 7, dtype=torch.int32, device=DEVICE)
@@ -905,7 +908,9 @@ def test_prefill_shardq_split_matches_replicated(monkeypatch, world, gather):
             return ref[len(gathered) - 1][torch.from_numpy(token_ids).to(DEVICE)]
 
         group = types.SimpleNamespace(rank_in_group=rank, all_gatherv=all_gatherv)
-        monkeypatch.setattr(rocm_aiter_mla_sparse, "get_tp_group", lambda g=group: g)
+        monkeypatch.setattr(
+            rocm_aiter_mla_sparse, "get_pcp_group", lambda _, g=group: g
+        )
         pool = torch.randint(0, 200, ref_pool.shape, dtype=torch.int32, device=DEVICE)
         outs = layers(tokens, pool)
         assert len(gathered) == 3

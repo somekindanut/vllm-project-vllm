@@ -7,8 +7,8 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.config import VllmConfig, get_current_vllm_config
-from vllm.distributed import get_dcp_group, get_pcp_group
+from vllm.config import ParallelGroup, VllmConfig, get_current_vllm_config
+from vllm.distributed import get_dcp_group, get_dcp_world_size_and_rank, get_pcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.attention.dsa.fused_mqa_topk import (
     FUSED_MQA_TOPK_MAX_KEYS,
@@ -44,12 +44,19 @@ from vllm.v1.attention.backend import (
     MultipleOf,
 )
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
-from vllm.v1.attention.backends.mla.sparse_utils import request_row_bounds
+from vllm.v1.attention.backends.mla.sparse_utils import (
+    pcp_shard_rows,
+    request_row_bounds,
+)
 from vllm.v1.attention.backends.utils import (
     get_dcp_local_seq_lens,
     split_decodes_and_prefills,
 )
-from vllm.v1.attention.ops.shardq import ShardQSplit, build_shardq_split
+from vllm.v1.attention.ops.shardq import (
+    AttentionPCPBatch,
+    build_attention_pcp_batch,
+    shared_pcp_groups,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheLayout,
@@ -564,26 +571,27 @@ class BuildPrefillChunkMetadataKernel(
             input_variant=input_variant,
         )
 
-    def get_warmup_keys(self, vllm_config: VllmConfig) -> list[CompileKey]:
+    def get_warmup_keys(
+        self, vllm_config: VllmConfig, parallel_group: ParallelGroup | None = None
+    ) -> list[CompileKey]:
         max_tokens = max(1, min(vllm_config.scheduler_config.max_num_batched_tokens, 8))
         hf_text_config = vllm_config.model_config.hf_text_config
-        parallel_config = vllm_config.parallel_config
+        parallel_config = vllm_config.parallel_config.for_group(parallel_group)
         dcp_world = parallel_config.decode_context_parallel_size
         dcp_interleave = parallel_config.cp_kv_cache_interleave_size
-        dcp_rank = get_dcp_group().rank_in_group if dcp_world > 1 else 0
-        dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world)]
-        if dcp_world > 1 and (
-            parallel_config.prefill_context_parallel_size > 1
-            or vllm_config.attention_config.sparse_mla_shard_q
-        ):
-            # PCP+DCP prefill constructs a global PCP chunk plan and therefore
-            # dispatches this kernel with already-localized row starts, and a
-            # DCP ShardQ step plans its chunks over a gathered, non-DCP
-            # context. The runtime key is normalized to rank 0/world 1 in those
-            # paths; warm it explicitly so one rank cannot enter a collective
-            # while another rank is still compiling the first real inference
-            # batch.
-            dcp_cases.append(dict(DCP_RANK=0, DCP_WORLD=1))
+        dcp_rank = get_dcp_group(parallel_group).rank_in_group if dcp_world > 1 else 0
+        dcp_cases = [dict(DCP_RANK=dcp_rank, DCP_WORLD=dcp_world, HAS_POSITIONS=False)]
+        # Both PCP paths plan over gathered keys. Only ShardQ needs explicit
+        # positions for its non-contiguous query tokens.
+        attention = vllm_config.parallel_config.for_group(ParallelGroup.ATTENTION)
+        if dcp_world > 1 and attention.prefill_context_parallel_size > 1:
+            dcp_cases.append(
+                dict(
+                    DCP_RANK=0,
+                    DCP_WORLD=1,
+                    HAS_POSITIONS=parallel_config.prefill_context_parallel_size == 1,
+                )
+            )
         compress_ratios = tuple(
             dict.fromkeys(
                 max(1, int(ratio))
@@ -612,12 +620,6 @@ class BuildPrefillChunkMetadataKernel(
             or [dcp_interleave],
             BLOCK_SIZE=self.BLOCK_SIZE,
             COMPRESS_RATIO=list(compress_ratios),
-            # ShardQ passes the query tokens' positions.
-            HAS_POSITIONS=(
-                [False, True]
-                if vllm_config.attention_config.sparse_mla_shard_q
-                else [False]
-            ),
             # PCP's global cumulative lengths are the second row of one packed
             # allocation, so their pointer is not always 16-byte aligned.
             # Prefill chunking can independently unalign uncompressed lengths.
@@ -695,16 +697,6 @@ class BuildPrefillChunkMetadataKernel(
 class DeepseekV32IndexerPrefillMetadata:
     chunks: list[DeepseekV32IndexerPrefillChunkMetadata]
     max_prefill_seq_len: int = -1
-    # Under ShardQ, the chunks cover the decode tokens and this TP rank's
-    # tokens, gathered compactly in the order their top-k is written: the
-    # indices of those tokens.
-    shardq_gather_indices: torch.Tensor | None = None
-    # The split behind shardq_gather_indices and the requests' query ranges
-    # over those tokens.
-    shardq_split: ShardQSplit | None = None
-    shardq_query_start_loc_cpu: torch.Tensor | None = None
-    # The tokens' rows on the device, uploaded by the first layer to exchange.
-    shardq_rows: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -747,6 +739,15 @@ class DeepseekV32IndexerMetadata:
     block_table: torch.Tensor | None = None
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
+    # Under attention PCP, this rank's batch, whose rows these are.
+    attention_pcp: AttentionPCPBatch | None = None
+
+    @property
+    def query_rows(self) -> torch.Tensor | None:
+        """Under attention PCP, the step's tokens the rows query (decode tokens
+        in place, then this rank's); None when the query arrives in row
+        order."""
+        return None if self.attention_pcp is None else self.attention_pcp.query_rows
 
 
 @triton.jit(do_not_specialize=["num_reqs", "num_actual_tokens", "num_tokens"])
@@ -1000,24 +1001,6 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
     )
 
 
-def upload_shardq_indices(
-    split: ShardQSplit, query_start_loc_cpu: torch.Tensor, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather indices on the device and query ranges renumbered over them.
-
-    Fresh host memory each step: async scheduling builds the next step before
-    this step's copy runs, which a reused pinned buffer would race with.
-    """
-    num_decode_tokens = split.num_decode_tokens
-    indices = np.concatenate(
-        (np.arange(num_decode_tokens), split.local_token_ids + num_decode_tokens)
-    ).astype(np.int32)
-    renumbered = torch.searchsorted(
-        torch.from_numpy(indices), query_start_loc_cpu, out_int32=True
-    )
-    return async_tensor_h2d(indices, device), renumbered
-
-
 class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
     # The indexer opts out of the shared reorder-threshold vote (see __init__),
     # so this is None; its own split uses self.decode_threshold.
@@ -1038,21 +1021,21 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         super().__init__(*args, **kwargs)
         scheduler_config = self.vllm_config.scheduler_config
         parallel_config = self.vllm_config.parallel_config
-        self.dcp_world_size = parallel_config.decode_context_parallel_size
-        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
+        layers = self.vllm_config.compilation_config.static_forward_context
+        cache = layers.get(self.layer_names[0]) if self.layer_names else None
+        self.dcp_world_size, self.dcp_rank = get_dcp_world_size_and_rank(
+            self.kv_cache_spec.dcp_sharded, getattr(cache, "parallel_group", None)
+        )
         self.pcp_world_size = parallel_config.prefill_context_parallel_size
         self.use_pcp = self.pcp_world_size > 1
         self.pcp_rank = get_pcp_group().rank_in_group if self.use_pcp else 0
         self.cp_kv_cache_interleave_size = parallel_config.cp_kv_cache_interleave_size
-        # Whether a main MLA layer reads these indexers' top-k token-sharded.
-        # Under DCP the MLA layer's gathered context plans them instead
-        # (vllm.v1.attention.ops.dcp_shardq).
-        layers = self.vllm_config.compilation_config.static_forward_context
-        self.use_shardq = self.dcp_world_size == 1 and any(
-            getattr(layers.get(name), "use_shardq", False) for name in self.layer_names
+        # Under DCP the MLA layer plans both caches together.
+        self.token_sharded_groups = (
+            shared_pcp_groups(self) if self.dcp_world_size == 1 else frozenset()
         )
-        self.use_sp_shardq = all(
-            getattr(layers.get(name), "use_sp_shardq", False)
+        self.gather_shardq_topk = any(
+            getattr(layers.get(name), "gather_shardq_topk", False)
             for name in self.layer_names
         )
         # KV compression (DeepseekV4). Default to 1 for no compression.
@@ -1543,7 +1526,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         seq_lens = common_attn_metadata.seq_lens
         slot_mapping = common_attn_metadata.slot_mapping
         block_table = common_attn_metadata.block_table_tensor
-        dcp_local_seq_lens = common_attn_metadata.dcp_local_seq_lens
 
         compressed_slot_mapping = slot_mapping
         if self.compress_ratio > 1:
@@ -1593,29 +1575,37 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 pcp_partitioned=common_attn_metadata.pcp_partitioned,
             )
 
+        batch = None
+        if self.token_sharded_groups:
+            batch = build_attention_pcp_batch(
+                common_attn_metadata,
+                self.vllm_config,
+                self.token_sharded_groups,
+                exchange_tokens=self.gather_shardq_topk,
+            )
+        if batch is not None:
+            # Score this rank's rows; every token's keys are written above.
+            common_attn_metadata = batch.common_attn_metadata
+            num_reqs = common_attn_metadata.num_reqs
+            num_tokens = common_attn_metadata.num_actual_tokens
+            query_start_loc = common_attn_metadata.query_start_loc
+            query_start_loc_cpu = common_attn_metadata.query_start_loc_cpu
+            seq_lens = common_attn_metadata.seq_lens
+            block_table = common_attn_metadata.block_table_tensor
+
+        # A rank-local batch's prefill segments may be short.
+        rank_local = common_attn_metadata.pcp_partitioned or batch is not None
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
                 require_uniform=not (self.use_flattening or self.supports_varlen),
-                treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
+                treat_short_extends_as_decodes=not rank_local,
             )
         )
 
         assert num_decodes + num_prefills == num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
-
-        split = (
-            build_shardq_split(
-                common_attn_metadata, self.vllm_config, self.use_sp_shardq
-            )
-            if self.use_shardq
-            else None
-        )
-        if split is not None and split.sequence_parallel:
-            # Score local decode rows through the same causal prefill chunks.
-            num_decodes = num_decode_tokens = 0
-            num_prefills, num_prefill_tokens = num_reqs, num_tokens
 
         prefill_metadata = None
         if num_prefills > 0:
@@ -1632,57 +1622,17 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 if self.compress_ratio > 1
                 else seq_lens_cpu
             )
-            positions = shardq_gather_indices = None
-            if split is not None:
-                # Tokens this builder counts as decodes stay in place there.
-                assert num_decode_tokens <= split.num_decode_tokens
-                # Every rank scores every decode token in place, then its own
-                # tokens compactly, in the order the token-sharded attention
-                # reads them.
-                shardq_gather_indices, query_start_loc_cpu = upload_shardq_indices(
-                    split, query_start_loc_cpu[: num_reqs + 1], self.device
-                )
-                # Chunk only these tokens, each at its position, and renumber
-                # the requests' query ranges (the decodes' stay put).
-                token_to_req = torch.searchsorted(
-                    query_start_loc[1 : num_reqs + 1], shardq_gather_indices, right=True
-                )
-                positions = (
-                    shardq_gather_indices
-                    + seq_lens[token_to_req]
-                    - query_start_loc[token_to_req + 1]
-                )
-                query_start_loc = async_tensor_h2d(query_start_loc_cpu, self.device)
-                if split.sequence_parallel:
-                    # Q and head weights already arrive in the local row order.
-                    shardq_gather_indices = None
             prefill_query_lens_cpu = torch.diff(
                 query_start_loc_cpu[num_decodes : num_decodes + num_prefills + 1]
             )
             max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
-            # Upper bound is exact for prefill rows (the `[num_decodes:]`
-            # slice below).
-            assert common_attn_metadata.seq_lens_cpu_upper_bound is not None
-            seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
-            req_idx = None
-            shard_rows = None
+            req_idx = shard_rows = None
             if common_attn_metadata.pcp_partitioned and self.dcp_world_size > 1:
-                # The gathered KV must be packed identically on every PCP rank:
-                # chunk by request from its DCP shard rows, which every rank
-                # holds. A dummy batch bypasses the PCP manager and has one
-                # row per request, so its own extent is the request's.
-                req_idx = common_attn_metadata.req_idx
-                if req_idx is None:
-                    req_idx = np.arange(num_reqs)
-                shard_rows_cpu = common_attn_metadata.dcp_local_seq_lens_cpu_upper_bound
-                if shard_rows_cpu is None:
-                    shard_rows_cpu = get_dcp_local_seq_lens(
-                        seq_lens_cpu,
-                        self.dcp_world_size,
-                        0,
-                        self.cp_kv_cache_interleave_size,
-                    )
-                shard_rows = shard_rows_cpu.numpy()
+                req_idx, shard_rows = pcp_shard_rows(
+                    common_attn_metadata,
+                    self.dcp_world_size,
+                    self.cp_kv_cache_interleave_size,
+                )
                 chunk_specs = self._split_pcp_dcp_prefill_chunks(
                     req_idx[num_decodes:],
                     shard_rows[num_decodes:],
@@ -1728,7 +1678,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     dcp_world_size=self.dcp_world_size,
                     cp_kv_cache_interleave_size=self.compressed_cp_interleave_size,
                     pcp_plan=pcp_plan,
-                    positions=positions,
                 )
                 # Skip when total_seq_lens is 0 (i.e., no compressed token).
                 if metadata is not None:
@@ -1740,11 +1689,6 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     if num_prefills > 0
                     else 0
                 ),
-                shardq_gather_indices=shardq_gather_indices,
-                shardq_split=split,
-                shardq_query_start_loc_cpu=query_start_loc_cpu
-                if split is not None
-                else None,
             )
 
         decode_metadata = None
@@ -1772,10 +1716,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # the first decode token would run top-k against too short a local KV
             # range and miss valid tokens. Keep the global seq_lens here and
             # localize the expanded bounds further down.
-            global_seq_lens_for_decode: torch.Tensor | None = None
-            if dcp_local_seq_lens is not None:
-                global_seq_lens_for_decode = common_attn_metadata.seq_lens[:num_decodes]
             seq_lens = common_attn_metadata.seq_lens[:num_decodes]
+            global_seq_lens_for_decode = seq_lens if self.dcp_world_size > 1 else None
             block_table = common_attn_metadata.block_table_tensor[:num_decodes, ...]
 
             max_decode_len = int(decode_lens_cpu.max().item())
@@ -1885,7 +1827,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             # DCP: localize the now-expanded per-token global bounds to this
             # rank's owned KV. Done here (after expansion) so each token's global
             # causal length is localized individually; see the comment above.
-            if dcp_local_seq_lens is not None:
+            if self.dcp_world_size > 1:
                 seq_lens = self._dcp_localize_decode_seq_lens(
                     seq_lens, num_decodes, seq_lens_is_buffer_view
                 )
@@ -1947,6 +1889,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             decode=decode_metadata,
             block_table=common_attn_metadata.block_table_tensor,
             pcp_partitioned=common_attn_metadata.pcp_partitioned,
+            attention_pcp=batch,
         )
 
         return attn_metadata

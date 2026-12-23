@@ -9,7 +9,12 @@ from typing import Any, ClassVar, cast
 import torch
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CUDAGraphMode,
+    ParallelGroup,
+    VllmConfig,
+    get_current_vllm_config,
+)
 from vllm.config.cache import CacheDType
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
@@ -83,6 +88,7 @@ from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_indexer_q_projects_weights,
     rocm_mxfp4_indexer_q_quant,
 )
+from vllm.v1.attention.ops.shardq import ATTENTION_ONLY
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -106,8 +112,7 @@ def _indexer_shardq_enabled(vllm_config: VllmConfig) -> bool:
     parallel = vllm_config.parallel_config
     cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
     return (
-        vllm_config.attention_config.sparse_mla_shard_q
-        and parallel.tensor_parallel_size > 1
+        parallel.for_group(ParallelGroup.ATTENTION).prefill_context_parallel_size > 1
         and parallel.decode_context_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
         and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
@@ -829,7 +834,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             # The indexer scores this rank's ShardQ tokens, then gathers the
             # top-k back into token order: attention stays head-sharded.
             k_cache = self.indexer.k_cache
-            k_cache.use_shardq = k_cache.gather_shardq_topk = True
+            k_cache.token_sharded_groups = ATTENTION_ONLY
+            k_cache.gather_shardq_topk = True
         if self.compressor is None and self.indexer is None:
             # Dense layers have nothing to overlap; keep the base serial path.
             self.aux_stream_list = None

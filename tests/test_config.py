@@ -39,6 +39,7 @@ from vllm.config import (
     ModelConfig,
     ObservabilityConfig,
     ParallelConfig,
+    ParallelGroup,
     PoolerConfig,
     SchedulerConfig,
     SpeculativeConfig,
@@ -1023,6 +1024,7 @@ def test_kv_offloading_does_not_skip_dcp_interleave_validation():
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=2,
+            max_dcp_size=2,
             cp_kv_cache_interleave_size=3,
         ),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
@@ -2250,6 +2252,153 @@ def _parallel_config(**kwargs) -> ParallelConfig:
     not reach the platform probe that picks one for us."""
     kwargs.setdefault("distributed_executor_backend", "mp")
     return ParallelConfig(**kwargs)
+
+
+def _group_config(*, tp=None, pcp=None, dcp=None, model_pcp=1, model_dcp=1):
+    return _parallel_config(
+        tensor_parallel_size=4,
+        prefill_context_parallel_size=model_pcp,
+        decode_context_parallel_size=model_dcp,
+        tensor_parallel_group_sizes=tp or {},
+        prefill_context_parallel_group_sizes=pcp or {},
+        decode_context_parallel_group_sizes=dcp or {},
+    )
+
+
+def test_deprecated_dcp_q_replicate(monkeypatch):
+    def q_tp(**kwargs):
+        pc = _parallel_config(
+            tensor_parallel_size=4, decode_context_parallel_size=2, **kwargs
+        )
+        return pc.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size
+
+    monkeypatch.delenv("VLLM_DCP_Q_REPLICATE", raising=False)
+    assert q_tp(dcp_q_replicate=True) == 2
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "0")
+    assert q_tp(dcp_q_replicate=True) == 4
+    monkeypatch.setenv("VLLM_DCP_Q_REPLICATE", "1")
+    assert q_tp(dcp_q_replicate=False) == 2
+    assert q_tp(tensor_parallel_group_sizes={"q_proj": 4}) == 4
+
+
+@pytest.mark.parametrize("model_dcp,indexer_dcp", [(1, 4), (4, 1)])
+def test_indexer_inherits_model_dcp(model_dcp, indexer_dcp):
+    """Caches that don't opt into the indexer group follow model-wide DCP."""
+    from vllm.config import set_current_vllm_config
+    from vllm.models.deepseek_v4.attention import DeepseekV4IndexerCache as V4Cache
+    from vllm.models.deepseek_v41.attention import DeepseekV4IndexerCache as V41Cache
+    from vllm.models.glm5next.common.attention import Glm5NextIndexerCache
+    from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerCache
+    from vllm.v1.worker.gpu.attn_utils import get_kv_cache_layer_configs
+
+    config = VllmConfig(
+        parallel_config=_group_config(
+            model_dcp=model_dcp, dcp={"indexer": indexer_dcp}
+        ),
+        cache_config=CacheConfig(block_size=256),
+    )
+    with set_current_vllm_config(config):
+        cache = config.cache_config
+        V4Cache(132, torch.uint8, "v4", cache, compress_ratio=4)
+        V41Cache(132, torch.uint8, "v41", cache, compress_ratio=4)
+        KimiK3IndexerCache(132, torch.uint8, "kimi", cache)
+        Glm5NextIndexerCache(
+            head_dim=132,
+            dtype=torch.uint8,
+            prefix="glm",
+            cache_config=cache,
+            index_kpool=4,
+        )
+        layers = get_kv_cache_layer_configs(config)
+        for name in ("v4", "v41", "kimi", "glm"):
+            assert layers[name].spec.dcp_sharded == (model_dcp > 1)
+
+
+@pytest.mark.parametrize(
+    "enabled, mode, groups, expected",
+    [
+        (None, None, {}, {"attention": 4}),
+        (None, None, {"attention": 1}, {"attention": 1}),
+        (None, None, {"attention": 2}, {"attention": 2}),
+        (None, None, {"q_proj": 4}, {"attention": 4, "q_proj": 4}),
+        (True, None, {}, {"attention": 4}),
+        (None, "fuse_sp", {}, {"attention": 4, "q_proj": 4}),
+        (False, "fuse_sp", {}, {}),
+        (False, None, {"q_proj": 4}, {"attention": 4, "q_proj": 4}),
+        (True, "fuse_sp", {"attention": 2}, {"attention": 2}),
+        (True, "fuse_sp", {"q_proj": 1}, {"attention": 4, "q_proj": 1}),
+    ],
+)
+def test_deprecated_shard_q_settings(enabled, mode, groups, expected):
+    config = VllmConfig(
+        model_config=ModelConfig(hf_overrides={"index_topk": 2048, "num_experts": 8}),
+        parallel_config=_parallel_config(
+            tensor_parallel_size=4,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            prefill_context_parallel_group_sizes=groups,
+        ),
+        attention_config=AttentionConfig(
+            sparse_mla_shard_q=enabled,
+            sparse_mla_shard_q_mode=mode,
+        ),
+    )
+    assert config.parallel_config.prefill_context_parallel_group_sizes == expected
+
+
+def test_parallel_group_sizes_override_model_wide_sizes():
+    config = _group_config(model_dcp=4)
+    assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 4
+    assert config.for_group(ParallelGroup.ATTENTION).tensor_parallel_size == 1
+
+    config = _group_config(tp={"q_proj": 2}, model_dcp=2)
+    assert config.for_group(ParallelGroup.Q_PROJ).tensor_parallel_size == 2
+    attention = config.for_group(ParallelGroup.ATTENTION)
+    assert attention.tensor_parallel_size == 2
+    assert attention.decode_context_parallel_size == 2
+    assert config.for_group(ParallelGroup.INDEXER).tensor_parallel_size == 2
+    assert config.tensor_parallel_size == 4
+
+    config = _group_config(dcp={"indexer": 4})
+    assert config.for_group(ParallelGroup.INDEXER).decode_context_parallel_size == 4
+    assert config.for_group(None).decode_context_parallel_size == 1
+    assert config.max_dcp_size == 4
+
+    config = _group_config(dcp={"attention": 4, "attention.indexer": 1})
+    assert config.decode_context_parallel_size == 4
+    assert config.for_group(ParallelGroup("indexer")).decode_context_parallel_size == 1
+    draft = replace(config, decode_context_parallel_size=1)
+    assert draft.max_dcp_size == 1
+
+    config = _group_config(pcp={"attention": 4})
+    attention = config.for_group(ParallelGroup.ATTENTION)
+    assert attention.tensor_parallel_size == 1
+    assert attention.prefill_context_parallel_size == 4
+    assert config.for_group(ParallelGroup.INDEXER).prefill_context_parallel_size == 1
+    assert config.prefill_context_parallel_size == 1
+    assert config.world_size == 4
+
+
+@pytest.mark.parametrize(
+    ("sizes", "error"),
+    [
+        ({"tp": {"q_proj": 3}}, "tp.q_proj=3"),
+        ({"tp": {"attention": 1}}, "tp.attention=1"),
+        ({"tp": {"q_proj": 2}, "model_pcp": 2, "model_dcp": 2}, "tp.q_proj=2"),
+        ({"tp": {"q_proj": 2}, "model_dcp": 8}, "divisible by dcp_size=8"),
+        ({"dcp": {"q_proj": 2}}, "dcp.q_proj"),
+        ({"dcp": {"indexer": 4}, "model_dcp": 2}, "same DCP size"),
+        ({"dcp": {"indexer": 3}}, "divisible"),
+        ({"pcp": {"attention": 3}}, "divisible"),
+        ({"pcp": {"q_proj": 3}}, "divisible"),
+        ({"pcp": {"indexer": 4}}, "pcp.attention.indexer is not supported"),
+        ({"pcp": {"attention": 4}, "model_pcp": 2}, "cannot be combined"),
+    ],
+)
+def test_parallel_group_sizes_validation(sizes, error):
+    with pytest.raises(ValueError, match=error):
+        _group_config(**sizes)
 
 
 @pytest.fixture
@@ -5307,6 +5456,7 @@ def test_validate_mamba_align_subblock_prefill():
         model_config=SimpleNamespace(is_hybrid=True),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
+            max_dcp_size=1,
         ),
         scheduler_config=SimpleNamespace(
             max_num_batched_tokens=8192,
@@ -6722,17 +6872,16 @@ def test_hf_token_is_excluded_from_serialization(mock_resolve):
         (False, False, False, 2, 1, None),
     ],
 )
-def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, error):
+def test_hc_sp_model_support(
+    tmp_path, enabled, supported, cuda_alike, tp_size, pp_size, error
+):
     """Validate active HC SP configurations and ignore the flag with TP=1."""
+    from transformers import LlamaConfig
+
     from vllm.model_executor.models.registry import ModelRegistry
 
-    model = SimpleNamespace(
-        architectures=["HCModel"],
-        registry=ModelRegistry,
-        model_arch_config=SimpleNamespace(total_num_attention_heads=8),
-        multimodal_config=None,
-        verify_eplb_config=lambda parallel_config: None,
-    )
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    model = ModelConfig(str(tmp_path))
     parallel = ParallelConfig(
         enable_hc_sp=enabled,
         tensor_parallel_size=tp_size,
@@ -6746,13 +6895,9 @@ def test_hc_sp_model_support(enabled, supported, cuda_alike, tp_size, pp_size, e
             return_value=cuda_alike,
         ),
         patch.object(ModelRegistry, "is_hc_sp_supported_model", return_value=supported),
-        patch.object(ModelRegistry, "is_pp_supported_model", return_value=True),
+        pytest.raises(ValueError, match=error) if error else nullcontext(),
     ):
-        if error:
-            with pytest.raises(ValueError, match=error):
-                ModelConfig.verify_with_parallel_config(model, parallel)
-        else:
-            ModelConfig.verify_with_parallel_config(model, parallel)
+        model.verify_with_parallel_config(parallel)
 
 
 @pytest.mark.parametrize(

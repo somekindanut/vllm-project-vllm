@@ -2267,6 +2267,15 @@ class VllmConfig:
                     "and QSA models with indexer_budget."
                 )
 
+        # Draft loaders can rebuild this config with the target's model_config.
+        spec = self.speculative_config
+        if (
+            self.model_config is not None
+            and hasattr(self.model_config.hf_text_config, "index_topk")
+            and (spec is None or self.parallel_config is spec.target_parallel_config)
+        ):
+            self.attention_config.set_shardq_defaults(self.parallel_config)
+
         self._normalize_piecewise_cudagraph_mode(
             breakable_cudagraph_enabled=breakable_cudagraph_enabled
         )
@@ -4124,7 +4133,7 @@ class VllmConfig:
 
         # Runs after adjust_dcp_kv_cache_interleave_size, so an auto-resolved NIXL
         # interleave is already the local block size here.
-        if self.parallel_config.decode_context_parallel_size > 1:
+        if self.parallel_config.max_dcp_size > 1:
             assert (
                 self.parallel_config.cp_kv_cache_interleave_size <= block_size
                 and block_size % self.parallel_config.cp_kv_cache_interleave_size == 0

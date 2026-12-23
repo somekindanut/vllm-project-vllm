@@ -1,11 +1,125 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import numpy as np
 import torch
 
 from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_tp_group,
 )
+
+
+class RankSegments(NamedTuple):
+    """Contiguous query segments assigned to one rank, in execution order."""
+
+    request_indices: np.ndarray
+    offsets: np.ndarray
+    lengths: np.ndarray
+
+    def prepend_requests(self, lengths: np.ndarray) -> "RankSegments":
+        """Keep leading requests whole on this rank."""
+        n = len(lengths)
+        return RankSegments(
+            np.concatenate((np.arange(n), self.request_indices + n)),
+            np.concatenate((np.zeros_like(lengths), self.offsets)),
+            np.concatenate((lengths, self.lengths)),
+        )
+
+    def fill_query_start_loc(self, out: np.ndarray) -> None:
+        """Write cumulative token counts, repeating the last for padded requests."""
+        n = len(self.lengths)
+        out[0] = 0
+        np.cumsum(self.lengths, out=out[1 : n + 1])
+        out[n + 1 :] = out[n]
+
+
+@dataclass
+class QueryPartition:
+    """Query chunks indexed by [rank, request in batch order, chunk].
+
+    Each rank gets one chunk per request for contiguous splits, two for zigzag.
+    """
+
+    request_order: np.ndarray
+    offsets: np.ndarray
+    lengths: np.ndarray
+
+    @property
+    def token_counts(self) -> np.ndarray:
+        return self.lengths.sum(axis=(1, 2))
+
+    def rank_segments(self, rank: int, *, merge_adjacent: bool = False) -> RankSegments:
+        offsets, lengths = self.offsets[rank], self.lengths[rank]
+        if merge_adjacent and lengths.shape[1] == 2:
+            # Attention can process contiguous chunks as a single query.
+            adjacent = offsets[:, 0] + lengths[:, 0] == offsets[:, 1]
+            lengths = lengths.copy()
+            lengths[adjacent, 0] += lengths[adjacent, 1]
+            lengths[adjacent, 1] = 0
+        req, chunk = np.nonzero(lengths)
+        return RankSegments(
+            self.request_order[req], offsets[req, chunk], lengths[req, chunk]
+        )
+
+    def token_ids(self, query_start_loc: np.ndarray) -> np.ndarray:
+        if self.lengths.shape[2] == 1:
+            # Concatenating contiguous shards preserves the input order.
+            return np.arange(self.lengths.sum())
+        starts = query_start_loc[self.request_order, None] + self.offsets
+        lengths = self.lengths.ravel()
+        local_starts = np.cumsum(lengths) - lengths
+        return np.arange(lengths.sum()) + np.repeat(
+            starts.ravel() - local_starts, lengths
+        )
+
+
+def contiguous_partition(query_lens: np.ndarray, world: int) -> QueryPartition:
+    """Intersect each request with the padded token shards produced by sp_shard."""
+    ends = np.cumsum(query_lens)
+    chunk = -(-ends[-1] // world)
+    bounds = np.arange(world + 1)[:, None] * chunk - (ends - query_lens)
+    np.clip(bounds, 0, query_lens, out=bounds)
+    return QueryPartition(
+        np.arange(len(query_lens)),
+        bounds[:-1, :, None],
+        np.diff(bounds, axis=0)[:, :, None],
+    )
+
+
+def zigzag_partition(
+    query_lens: np.ndarray,
+    world: int,
+    *,
+    request_order: np.ndarray | None = None,
+    pad: bool = False,
+) -> QueryPartition:
+    """Pair early and late chunks of each query to balance causal attention work.
+
+    With four ranks, rank r gets chunks r and 7 - r::
+
+        query: | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+        rank 0:  0                           7
+        rank 1:      1                   6
+        rank 2:          2           5
+        rank 3:              3   4
+    """
+    if request_order is None:
+        request_order = np.arange(len(query_lens))
+    else:
+        query_lens = query_lens[request_order]
+    n = 2 * world
+    # Splitting a rounded-up span gives fixed-width chunks. Clip away padding.
+    span = ((query_lens + n - 1) // n) * n if pad else query_lens
+    bounds = np.arange(n + 1, dtype=np.int32)[:, None] * span // n
+    np.minimum(bounds, query_lens, out=bounds)
+    ranks = np.arange(world)
+    chunks = np.stack((ranks, n - 1 - ranks), axis=1)
+    offsets = bounds[chunks].transpose(0, 2, 1)
+    lengths = np.diff(bounds, axis=0)[chunks].transpose(0, 2, 1)
+    return QueryPartition(request_order, offsets, lengths)
 
 
 def _gather_prefill_cache_inputs(
