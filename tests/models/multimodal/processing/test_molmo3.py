@@ -60,6 +60,12 @@ def test_processor_override(
         assert isinstance(pixels, torch.Tensor)
         assert pixels.shape[0] <= max_crops + 1
 
+    for placeholder in processed["mm_placeholders"]["image"]:
+        # Transformers lets an image's layout and patch tokens attend to each
+        # other as one block.
+        assert placeholder.get_num_embeds() == placeholder.length
+        assert len(placeholder.extract_embeds_range()) == 1
+
 
 @pytest.mark.parametrize("model_id", [MODEL_ID])
 def test_multi_image_cache(model_id: str):
@@ -164,8 +170,10 @@ def test_video_placeholders_follow_processor_sampling(
         num_frames = int(data["video_num_crops"].sum())
         assert isinstance(num_pooled, torch.Tensor)
         placeholder = processed["mm_placeholders"]["video"][0]
-        assert placeholder.get_num_embeds() == int(num_pooled.sum())
-        assert len(placeholder.extract_embeds_range()) == num_frames
+        # <frame_start> and <frame_end> are vision tokens too. Timestamp text
+        # splits the rest into one run per frame, plus <frame_start> alone.
+        assert placeholder.get_num_embeds() == int(num_pooled.sum()) + 2
+        assert len(placeholder.extract_embeds_range()) == num_frames + 1
 
 
 @pytest.mark.parametrize(
