@@ -89,7 +89,6 @@ class SharedExperts(torch.nn.Module):
     @property
     def _disable_shared_experts_overlap(self) -> bool:
         # Disable shared expert overlap if:
-        #   - we are using eplb with non-safe backend, because of correctness issues
         #   - we are using flashinfer with DP, since there nothing to gain
         #   - we are using fully-sharded LoRA: the shared experts' LoRA layers
         #     all-gather / all-reduce across TP, and so does the routed
@@ -101,21 +100,11 @@ class SharedExperts(torch.nn.Module):
         if self._lora_fully_sharded:
             return True
 
-        # Both these comm backends have been shown to be safe for shared expert overlap.
-        _EPLB_OVERLAP_SAFE_BACKENDS = (
-            "allgather_reducescatter",
-            "deepep_v2",
-            "flashinfer_nvlink_one_sided",
-        )
-
         parallel_config = self._moe_config.moe_parallel_config
         if getattr(self._layer, "shard_sequence_parallel", False):
             # TODO: we may enable this to optimize further
             return True
-        return (
-            parallel_config.enable_eplb
-            and parallel_config.all2all_backend not in _EPLB_OVERLAP_SAFE_BACKENDS
-        ) or parallel_config.use_fi_nvl_two_sided_kernels
+        return parallel_config.use_fi_nvl_two_sided_kernels
 
     def _determine_shared_experts_order(
         self,
@@ -191,3 +180,66 @@ class SharedExperts(torch.nn.Module):
         self._output[self._output_idx] = self._layer(shared_experts_input)
 
         assert self._output[self._output_idx] is not None
+
+
+def reserve_shared_experts_aux_stream_workspaces(
+    model: torch.nn.Module,
+    *,
+    lane: int | None = None,
+) -> None:
+    """Locally reserve stream-keyed persistent workspaces for SharedExperts aux streams.
+
+    When profiling/warmup only runs batches above
+    `VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD`, a later small eager batch
+    dispatches the shared MLP onto `aux_stream` after workspace locking, where
+    stream-keyed Marlin locks would fail to allocate. Reserving those fixed-size
+    locks locally on the actual aux stream(s) before locking avoids running a
+    distributed warmup forward (which would risk PP/DP collective mismatches)
+    and ensures the allocation is accounted for during memory profiling.
+    """
+    if (
+        not current_platform.is_cuda_alike()
+        or envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD <= 0
+    ):
+        return
+
+    from vllm.v1.worker.workspace import (
+        current_workspace_manager,
+        is_workspace_manager_initialized,
+    )
+
+    if not is_workspace_manager_initialized():
+        return
+    workspace_manager = current_workspace_manager()
+    if workspace_manager.is_locked():
+        return
+
+    stream_dbo: dict[torch.cuda.Stream, bool] = {}
+    for module in model.modules():
+        if not isinstance(module, SharedExperts):
+            continue
+        if (
+            module._stream is None
+            or module._disable_shared_experts_overlap
+            or module._mk_can_overlap_shared_experts()
+        ):
+            continue
+        stream_dbo[module._stream] = (
+            stream_dbo.get(module._stream, False) or module.enable_dbo
+        )
+
+    if not stream_dbo:
+        return
+
+    from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+        reserve_marlin_workspace,
+    )
+
+    device = workspace_manager.device
+    for stream, uses_dbo in stream_dbo.items():
+        reserve_marlin_workspace(
+            device,
+            stream=stream,
+            lane=lane,
+            all_ubatches=uses_dbo,
+        )
