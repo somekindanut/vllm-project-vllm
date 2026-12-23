@@ -272,21 +272,15 @@ class BatchingDualQueueThreadPool(Generic[_JobIdT, _JobT]):
         # shutdown workpool.
         self._wp_shutdown_lock = threading.Lock()
 
-        self._n_read_threads = n_read_threads
-        self._n_write_threads = n_write_threads
-        self._n_read_batch_threads = n_read_threads if n_read_threads else 1
-        self._n_write_batch_threads = n_write_threads if n_write_threads else 1
+        # Factor to split job into.
+        self._n_read_batch_threads = n_read_threads or n_write_threads
+        self._n_write_batch_threads = n_write_threads or n_read_threads
+        # Refill whenever available cannot feed demand.
+        self._load_refill_threshold = n_read_threads or n_write_threads
+        self._store_refill_threshold = n_write_threads or n_read_threads
 
         self._load_waker: threading.Event = threading.Event()
         self._store_waker: threading.Event = threading.Event()
-
-        # Refill whenever available cannot feed demand.
-        self._load_refill_threshold = (
-            self._n_read_threads if self._n_read_threads else self._n_write_threads
-        )
-        self._store_refill_threshold = (
-            self._n_write_threads if self._n_write_threads else self._n_read_threads
-        )
 
         self._threads: list[threading.Thread] = []
         # Spawn work population

@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, ClassVar, Protocol, cast
+from typing import TYPE_CHECKING, ClassVar
 
 from typing_extensions import override
 
@@ -68,10 +68,6 @@ class _BatchResult:
     successful_keys: list[OffloadKey] | None = None
 
 
-class _TieringTransferJobLike(Protocol):
-    def is_materialized(self) -> bool: ...
-
-
 @dataclass
 class _JobRecord:
     """Per-job state shared by the submit path and get_finished_jobs."""
@@ -79,15 +75,11 @@ class _JobRecord:
     job: TransferJob
     batch_results: dict[int, _BatchResult | None] = field(default_factory=dict)
 
-    @property
-    def is_job_materialized(self) -> bool:
-        return cast(_TieringTransferJobLike, self.job).is_materialized()
-
     def transferred_blocks(self) -> int | None:
         results = [r for r in self.batch_results.values() if r is not None]
         if results:
             return sum(r.transferred_blocks for r in results)
-        if self.job.is_promotion and self.is_job_materialized:
+        if self.job.is_promotion and self.job.is_materialized():
             return 0
         return None
 
