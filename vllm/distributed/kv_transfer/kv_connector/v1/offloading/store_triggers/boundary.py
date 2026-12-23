@@ -163,6 +163,7 @@ def build_aligned_boundary_store_jobs(
                 # this step. A handoff can be produced by this step's CoW.
                 fenced_block_ids=None if finished_source else [block_id],
                 deferred_fence_block_ids=[block_id] if finished_source else None,
+                record_step=sink.current_step,
             )
             events_tracker.record_store(
                 req,
