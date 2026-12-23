@@ -1392,6 +1392,47 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self.primary_tier.lookup(first[0], other) is not LookupResult.MISS
 
+    def test_finished_request_keeps_shared_queued_promotion(self, manager_setup):
+        """A shared queued promotion moves to a surviving waiter with its
+        positions when its originating request finishes."""
+        [shared_chunk] = to_keys([1])
+        self.secondary_tier1.chunks[shared_chunk] = True
+        req1_ctx = ReqContext(req_id="req1")
+        req2_ctx = ReqContext(req_id="req2")
+        self._start_request(req1_ctx)
+        self._start_request(req2_ctx)
+
+        assert self.manager.commit_hits([shared_chunk], [16], req1_ctx) is not None
+        assert self.manager.commit_hits([shared_chunk], [16], req2_ctx) is not None
+        self.manager.on_request_finished(req1_ctx)
+
+        assert "req1" not in self.manager._pending_load_submissions[0]
+        waiter_entry = self.manager._pending_load_submissions[0]["req2"]
+        assert waiter_entry.keys == [shared_chunk]
+        assert waiter_entry.positions == {shared_chunk: 16}
+        self._simulate_on_schedule_end()
+        assert self.primary_tier.lookup(shared_chunk, req2_ctx) is not LookupResult.MISS
+        assert "req1" not in self.primary_tier._request_accesses
+
+    def test_finished_waiter_drops_rehomed_queued_promotion(self, manager_setup):
+        """When the surviving waiter also finishes before flush, the re-homed
+        queued promotion is dropped instead of running with no plan."""
+        [shared_chunk] = to_keys([1])
+        self.secondary_tier1.chunks[shared_chunk] = True
+        req1_ctx = ReqContext(req_id="req1")
+        req2_ctx = ReqContext(req_id="req2")
+        self._start_request(req1_ctx)
+        self._start_request(req2_ctx)
+
+        assert self.manager.commit_hits([shared_chunk], [16], req1_ctx) is not None
+        assert self.manager.commit_hits([shared_chunk], [16], req2_ctx) is not None
+        self.manager.on_request_finished(req1_ctx)
+        self.manager.on_request_finished(req2_ctx)
+
+        assert not self.manager._pending_load_submissions
+        assert not self.manager._inflight_promotion_keys
+        assert not self.manager._unallocated_promotion_keys
+
     def test_store_of_a_queued_promotion_holds_its_room(self, manager_setup):
         """A store that writes keys queued for promotion holds their slots,
         so admission does not count that room twice."""
@@ -3985,7 +4026,18 @@ class TestPromotionAllocation:
         assert manager._metrics._stats._values.get(failure_key, {}).get((), 0) == 0
 
         # Trigger a failure.
-        result = manager._promotion_allocation(0, to_keys([2]), {}, req_ctx)
+        promo_key = to_keys([2])
+        manager.on_new_request(req_ctx)
+        job_id = manager._next_job_id()
+        job = TieringTransferJob(
+            job_id=job_id,
+            req_context=req_ctx,
+            keys=promo_key,
+            is_promotion=True,
+            alloc_fn=lambda k, p, c: None,
+        )
+        manager._register_job(job, 0)
+        result = manager._promotion_allocation(0, promo_key, {}, req_ctx, job_id=job_id)
         assert result is None
         assert manager._metrics._stats._values.get(failure_key, {}).get((), 0) == 1
 
@@ -4006,7 +4058,17 @@ class TestPromotionAllocation:
         tier_state = manager._metrics._tier_states[0]
         assert tier_state.primary_write_chunk_count == 0
 
-        result = manager._promotion_allocation(0, [key], {}, req_ctx)
+        manager.on_new_request(req_ctx)
+        job_id = manager._next_job_id()
+        job = TieringTransferJob(
+            job_id=job_id,
+            req_context=req_ctx,
+            keys=[key],
+            is_promotion=True,
+            alloc_fn=lambda k, p, c: None,
+        )
+        manager._register_job(job, 0)
+        result = manager._promotion_allocation(0, [key], {}, req_ctx, job_id=job_id)
 
         assert result is not None
         keys_out, chunk_ids_out = result
@@ -5107,6 +5169,166 @@ class TestTieringOffloadingManagerWithFsTier:
         )
 
         assert count_hits(primary_tier, [req1_chunk]) == 0
+        assert not manager._inflight_promotion_keys
+        assert not manager._jobs
+        assert not manager.has_pending_work()
+        manager._metrics.assert_idle()
+
+    def test_finished_request_keeps_shared_submitted_fs_promotion(
+        self, fs_manager_setup, monkeypatch, caplog
+    ):
+        """A finished request hands a shared unmaterialized FS promotion to a
+        surviving waiter so materialization runs under the waiter's context
+        without leaking _RequestCacheAccess for the finished request."""
+        manager, primary_tier, fs_tier = fs_manager_setup
+        [shared_chunk] = to_keys([1])
+        self._write_keys_to_fs(fs_tier, [shared_chunk])
+
+        req1_ctx = ReqContext(req_id="req1", _offload_key_positions={shared_chunk: 16})
+        req2_ctx = ReqContext(req_id="req2", _offload_key_positions={shared_chunk: 16})
+        manager.on_new_request(req1_ctx)
+        manager.on_new_request(req2_ctx)
+        assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.RETRY
+        assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.RETRY
+
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=["req1", "req2"], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
+        self._wait_lookup_workers(fs_tier)
+
+        with self._gate_fs_load_materialization(fs_tier, monkeypatch):
+            assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.HIT_PENDING
+            assert manager.commit_hits([shared_chunk], [16], req1_ctx) is not None
+            manager.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+                )
+            )
+            assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.HIT_PENDING
+            assert manager.commit_hits([shared_chunk], [16], req2_ctx) is not None
+            manager.on_request_finished(req1_ctx)
+            (job_meta,) = manager._jobs.values()
+            assert job_meta.owner.req_id == "req2"
+            assert job_meta.transfer_job.job_id in (
+                manager._req_state["req2"].promotion_job_ids
+            )
+
+        self._wait_fs_tier(manager, fs_tier)
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
+
+        assert count_hits(primary_tier, [shared_chunk]) == 1
+        assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.HIT
+        assert "req1" not in primary_tier._request_accesses
+        assert "req1" in primary_tier._finished_req_ids
+        assert "req1" not in primary_tier._policy._request_ranks
+        assert "req2" in primary_tier._request_accesses
+        assert "req2" in primary_tier._policy._request_ranks
+        assert "used the CPU offload cache after it finished" not in caplog.text
+        manager.on_request_finished(req2_ctx)
+        assert "req2" not in primary_tier._request_accesses
+        assert "req2" not in primary_tier._policy._request_ranks
+        assert not manager._inflight_promotion_keys
+        assert not manager._jobs
+        assert not manager.has_pending_work()
+        manager._metrics.assert_idle()
+
+    def test_finished_waiter_cancels_handed_off_submitted_fs_promotion(
+        self, fs_manager_setup, monkeypatch
+    ):
+        """If the surviving waiter also finishes before materialization, the
+        handed-off FS promotion is cancelled."""
+        manager, primary_tier, fs_tier = fs_manager_setup
+        [shared_chunk] = to_keys([1])
+        self._write_keys_to_fs(fs_tier, [shared_chunk])
+
+        req1_ctx = ReqContext(req_id="req1", _offload_key_positions={shared_chunk: 16})
+        req2_ctx = ReqContext(req_id="req2", _offload_key_positions={shared_chunk: 16})
+        manager.on_new_request(req1_ctx)
+        manager.on_new_request(req2_ctx)
+        assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.RETRY
+        assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.RETRY
+
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=["req1", "req2"], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
+        self._wait_lookup_workers(fs_tier)
+
+        with self._gate_fs_load_materialization(fs_tier, monkeypatch):
+            assert manager.lookup(shared_chunk, req1_ctx) is LookupResult.HIT_PENDING
+            assert manager.commit_hits([shared_chunk], [16], req1_ctx) is not None
+            manager.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+                )
+            )
+            assert manager.lookup(shared_chunk, req2_ctx) is LookupResult.HIT_PENDING
+            assert manager.commit_hits([shared_chunk], [16], req2_ctx) is not None
+            manager.on_request_finished(req1_ctx)
+            manager.on_request_finished(req2_ctx)
+
+        self._wait_fs_tier(manager, fs_tier)
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
+
+        assert count_hits(primary_tier, [shared_chunk]) == 0
+        assert "req1" not in primary_tier._request_accesses
+        assert "req2" not in primary_tier._request_accesses
+        assert not manager._inflight_promotion_keys
+        assert not manager._jobs
+        assert not manager.has_pending_work()
+        manager._metrics.assert_idle()
+
+    def test_refused_recommit_cancels_unshared_submitted_fs_promotion(
+        self, fs_manager_setup, monkeypatch
+    ):
+        """A refused re-commit cancels an unmaterialized FS promotion that no
+        other committed plan waits on."""
+        manager, primary_tier, fs_tier = fs_manager_setup
+        keys = to_keys(range(10))
+        self._write_keys_to_fs(fs_tier, keys)
+
+        req_ctx = ReqContext(req_id="req1")
+        manager.on_new_request(req_ctx)
+        for k in keys:
+            assert manager.lookup(k, req_ctx) is LookupResult.RETRY
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=["req1"], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
+        self._wait_lookup_workers(fs_tier)
+
+        with self._gate_fs_load_materialization(fs_tier, monkeypatch):
+            assert manager.lookup(keys[0], req_ctx) is LookupResult.HIT_PENDING
+            assert manager.commit_hits([keys[0]], [16], req_ctx) is not None
+            manager.on_schedule_end(
+                ScheduleEndContext(
+                    new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+                )
+            )
+            # Re-committing more keys than primary capacity fails and releases
+            # the plan, cancelling the unmaterialized submitted promotion.
+            assert manager.commit_hits(keys, positions_for(keys), req_ctx) is None
+
+        self._wait_fs_tier(manager, fs_tier)
+        manager.on_schedule_end(
+            ScheduleEndContext(
+                new_req_ids=[], preempted_req_ids=[], live_plan_req_ids=()
+            )
+        )
+
+        assert count_hits(primary_tier, [keys[0]]) == 0
         assert not manager._inflight_promotion_keys
         assert not manager._jobs
         assert not manager.has_pending_work()

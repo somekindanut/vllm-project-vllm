@@ -236,9 +236,16 @@ class TieringTransferJob(TransferJob):
         return self._keys_chunks[1]
 
 
-class JobMetadata(NamedTuple):
+@dataclass(slots=True)
+class JobMetadata:
     transfer_job: TieringTransferJob
     tier_idx: int
+    # Request currently owning a promotion job; starts as
+    # transfer_job.req_context and moves to a surviving waiter on plan release.
+    owner: ReqContext = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.owner = self.transfer_job.req_context
 
 
 class _SecondaryCopy(NamedTuple):
@@ -742,14 +749,14 @@ class TieringOffloadingManager(OffloadingManager):
         job_metadata = JobMetadata(transfer_job, tier_idx)
         self._jobs[transfer_job.job_id] = job_metadata
         if transfer_job.is_promotion:
-            state = self._req_state[transfer_job.req_context.req_id]
+            state = self._req_state[job_metadata.owner.req_id]
             state.promotion_job_ids.add(transfer_job.job_id)
         self._metrics.on_job_registered(job_metadata)
 
     def _pop_job(self, job_id: JobId) -> JobMetadata | None:
         job_metadata = self._jobs.pop(job_id, None)
         if job_metadata is not None and job_metadata.transfer_job.is_promotion:
-            state = self._req_state.get(job_metadata.transfer_job.req_context.req_id)
+            state = self._req_state.get(job_metadata.owner.req_id)
             if state is not None:
                 state.promotion_job_ids.discard(job_id)
         return job_metadata
@@ -770,8 +777,7 @@ class TieringOffloadingManager(OffloadingManager):
         self, job_metadata: JobMetadata, failed_keys: Collection[OffloadKey]
     ):
         """Update request load sources for failed keys of a transfer job"""
-        transfer_job = job_metadata.transfer_job
-        state = self._req_state.get(transfer_job.req_context.req_id)
+        state = self._req_state.get(job_metadata.owner.req_id)
         if state is not None:
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
             for key in failed_keys:
@@ -782,6 +788,7 @@ class TieringOffloadingManager(OffloadingManager):
         self, job_metadata: JobMetadata, completed_job: JobResult
     ) -> None:
         transfer_job = job_metadata.transfer_job
+        owner = job_metadata.owner
 
         if transfer_job.is_cancelled:
             assert not transfer_job.is_materialized()
@@ -791,7 +798,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         if not transfer_job.is_materialized():
             ## Promotion failed. lets not doom the request into a retry loop.
-            req_id = transfer_job.req_context.req_id
+            req_id = owner.req_id
             if req_id in self._req_state:
                 self._promotion_failed_requests.add(req_id)
             self._maybe_update_plan_sources(
@@ -819,7 +826,7 @@ class TieringOffloadingManager(OffloadingManager):
             self.primary_tier.complete_write(
                 successful_keys,
                 transfer_job.positions,
-                transfer_job.req_context,
+                owner,
                 True,
             )
             self._pin_for_plans(successful_keys)
@@ -838,7 +845,7 @@ class TieringOffloadingManager(OffloadingManager):
             self.primary_tier.complete_write(
                 failed_keys,
                 transfer_job.positions,
-                transfer_job.req_context,
+                owner,
                 False,
             )
 
@@ -1203,6 +1210,18 @@ class TieringOffloadingManager(OffloadingManager):
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
         self._drop_unshared_queued_promotions(req_id)
+        if state is not None:
+            for job_id in list(state.promotion_job_ids):
+                job_meta = self._jobs[job_id]
+                transfer_job = job_meta.transfer_job
+                plans = self._plans_containing(transfer_job.requested_keys)
+                if plans:
+                    waiter = plans[0][0]
+                    state.promotion_job_ids.discard(job_id)
+                    job_meta.owner = waiter.req_context
+                    waiter.promotion_job_ids.add(job_id)
+                    continue
+                self._maybe_cancel_promotion(job_id)
 
     def _promotion_allocation(
         self,
@@ -1210,12 +1229,15 @@ class TieringOffloadingManager(OffloadingManager):
         offload_keys: Collection[OffloadKey],
         positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
+        *,
+        job_id: JobId,
     ) -> tuple[list[OffloadKey], np.ndarray] | None:
         """Allocate primary tier slots for promotion, after pinning the
         request's readable plan keys so the allocation cannot evict them.
         If the allocation fails, the request keeps no pins."""
         self._unallocated_promotion_keys.difference_update(offload_keys)
-        state = self._req_state.get(req_context.req_id)
+        owner = self._jobs[job_id].owner
+        state = self._req_state.get(owner.req_id)
         # A job submitted for a plan since replaced leaves the new plan's pins.
         if state is not None and not any(
             key in state.plan_sources and key not in state.commit_pins
@@ -1225,7 +1247,7 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._pin_readable(state, list(state.plan_sources))
         primary_write_result = self.primary_tier.prepare_write(
-            offload_keys, positions, req_context
+            offload_keys, positions, owner
         )
 
         if primary_write_result is None:
@@ -1340,7 +1362,8 @@ class TieringOffloadingManager(OffloadingManager):
         self, req_id: str, keep: Collection[OffloadKey] = ()
     ) -> None:
         """Drop the request's promotions not submitted yet, except those in
-        `keep` and those another request's plan waits on."""
+        `keep`. Keys another request's committed plan waits on move to one
+        of those waiters instead of being dropped."""
         queued = [
             key
             for pending_by_ctx in self._pending_load_submissions.values()
@@ -1348,26 +1371,34 @@ class TieringOffloadingManager(OffloadingManager):
             for key in pending_by_ctx[req_id].keys
             if key not in keep
         ]
-        shared = {
-            key
-            for state, keys in self._plans_containing(queued)
-            if state.req_context.req_id != req_id
-            for key in keys
-        }
-        self._drop_queued_promotions(req_id, keep={*keep, *shared})
-
-    def _drop_queued_promotions(
-        self, req_id: str, keep: Collection[OffloadKey] = ()
-    ) -> None:
-        """Drop the request's promotions not submitted yet, except those in
-        `keep`."""
+        if not queued:
+            return
+        waiters: dict[OffloadKey, RequestState] = {}
+        for state, keys in self._plans_containing(queued):
+            for key in keys:
+                waiters.setdefault(key, state)
         for tier_idx, pending_by_ctx in list(self._pending_load_submissions.items()):
             entry = pending_by_ctx.get(req_id)
             if entry is not None:
                 kept: list[OffloadKey] = []
                 dropped: list[OffloadKey] = []
                 for key in entry.keys:
-                    (kept if key in keep else dropped).append(key)
+                    if key in keep:
+                        kept.append(key)
+                        continue
+                    waiter = waiters.get(key)
+                    if waiter is None:
+                        dropped.append(key)
+                        continue
+                    pos = entry.positions.pop(key, None)
+                    waiter_id = waiter.req_context.req_id
+                    waiter_entry = pending_by_ctx.get(waiter_id)
+                    if waiter_entry is None:
+                        waiter_entry = PendingPromotion(req_context=waiter.req_context)
+                        pending_by_ctx[waiter_id] = waiter_entry
+                    waiter_entry.keys.append(key)
+                    if pos is not None:
+                        waiter_entry.positions[key] = pos
                 for key in dropped:
                     entry.positions.pop(key, None)
                 self._forget_promotions(dropped)
@@ -1507,8 +1538,10 @@ class TieringOffloadingManager(OffloadingManager):
         submitted: set[str] = set()
         for idx, (tier_idx, entry) in enumerate(entries):
             tier = self.secondary_tiers[tier_idx]
-            alloc_fn = functools.partial(self._promotion_allocation, tier_idx)
             job_id = self._next_job_id()
+            alloc_fn = functools.partial(
+                self._promotion_allocation, tier_idx, job_id=job_id
+            )
             job_metadata = TieringTransferJob(
                 kind=JobKind.PROMOTION,
                 job_id=job_id,
@@ -1998,7 +2031,6 @@ class TieringOffloadingManager(OffloadingManager):
         state.is_finished = True
         # A plan that never reached prepare_load gives its pins back now.
         self._release_plan(req_context.req_id)
-        self._cancel_request_promotions(req_context.req_id)
         self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
 
     def _maybe_cancel_promotion(self, job_id: JobId) -> None:
@@ -2011,20 +2043,6 @@ class TieringOffloadingManager(OffloadingManager):
             # inflight promotion keys book-keeping.
             self._forget_promotions(transfer_job.requested_keys)
             self._maybe_update_plan_sources(job_meta, transfer_job.requested_keys)
-
-    def _cancel_request_promotions(self, req_id: str) -> None:
-        """Stop a finished request's promotions before they materialize.
-
-        Drops queued (not yet submitted) promotions and cancels
-        unmaterialized in-flight promotion jobs.
-        """
-        self._drop_queued_promotions(req_id)
-
-        # Cancel submitted promotions, that are still unmaterialized
-        # for the request.
-        state = self._req_state[req_id]
-        for job_id in state.promotion_job_ids:
-            self._maybe_cancel_promotion(job_id)
 
     def _maybe_finalize_request(
         self,

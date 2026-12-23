@@ -753,7 +753,7 @@ class TestPromotionLatency:
         )
 
         def primary_alloc_fn(keys, _positions, ctx):
-            return tiering_manager._promotion_allocation(0, keys, {}, ctx)
+            return tiering_manager._promotion_allocation(0, keys, {}, ctx, job_id=42)
 
         session = _FakeSession(
             peer_id="10.0.0.1:8000",
