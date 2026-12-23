@@ -262,7 +262,6 @@ _EMBEDDING_MODELS = {
         "vllm.models.mistral.clipstral",
         "MistralContrastiveEmbeddingModel",
     ),
-    "Phi3VForCausalLM": ("phi3v", "Phi3VForCausalLM"),
     "Qwen2VLForConditionalGeneration": ("qwen2_vl", "Qwen2VLForConditionalGeneration"),
     "SiglipModel": ("siglip", "SiglipEmbeddingModel"),
     "Siglip2Model": ("siglip2", "Siglip2EmbeddingModel"),
@@ -625,7 +624,6 @@ _MULTIMODAL_MODELS = {
         "paligemma",
         "PaliGemmaForConditionalGeneration",
     ),
-    "Phi3VForCausalLM": ("phi3v", "Phi3VForCausalLM"),
     "Phi4ForCausalLMV": ("phi4siglip", "Phi4ForCausalLMV"),
     "Phi4MMForCausalLM": ("phi4mm", "Phi4MMForCausalLM"),
     "PixtralForConditionalGeneration": ("pixtral", "PixtralForConditionalGeneration"),
@@ -895,6 +893,7 @@ _TRANSFORMERS_SUPPORTED_MODELS = {
         "transformers",
         "TransformersMultiModalForTranscription",
     ),
+    "Phi3VForCausalLM": ("transformers", "TransformersMultiModalForCausalLM"),
     "VibeVoiceAsrForConditionalGeneration": (
         "transformers",
         "TransformersMultiModalForTranscription",
