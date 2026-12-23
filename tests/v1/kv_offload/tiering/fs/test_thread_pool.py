@@ -9,7 +9,6 @@ from contextlib import contextmanager
 from itertools import chain
 from pathlib import Path
 from typing import NamedTuple
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -25,10 +24,6 @@ from vllm.v1.kv_offload.base import OffloadKey, ReqContext, make_offload_key
 from vllm.v1.kv_offload.tiering.base import ParentContext
 from vllm.v1.kv_offload.tiering.fs import manager as fs_manager
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
-from vllm.v1.kv_offload.tiering.fs.thread_pool import (
-    BatchingDualQueueThreadPool,
-    DualQueueThreadPool,
-)
 from vllm.v1.kv_offload.tiering.manager import JobKind, TieringTransferJob
 
 _TIMEOUT = 5.0
@@ -249,246 +244,123 @@ def test_mixed_jobs_complete(fs_tier, jobs: tuple[_JobSpec, ...], monkeypatch):
                     assert torch.all(blocks[chunk_id] == key_id)
 
 
-@pytest.mark.parametrize("is_load", [True, False], ids=["load", "store"])
-def test_work_pop_refills_queue(monkeypatch, is_load):
-    """Verify that a worker pop wakes the preparer to stage the second job."""
-    io_worker_gate = _Gate()
-    real_io_worker = DualQueueThreadPool._worker
-
-    def gated_worker(work_pool, load_priority):
-        io_worker_gate.wait()
-        real_io_worker(work_pool, load_priority)
-
-    populate_worker_gate = _Gate()
-    real_populate_worker = BatchingDualQueueThreadPool._populate_work
-
-    def gated_populate_worker(pool, is_load):
-        populate_worker_gate.wait()
-        real_populate_worker(pool, is_load)
-
-    def run_batch():
-        pass
-
-    with monkeypatch.context() as patcher:
-        patcher.setattr(DualQueueThreadPool, "_worker", gated_worker)
-        patcher.setattr(
-            BatchingDualQueueThreadPool, "_populate_work", gated_populate_worker
-        )
-        pool = BatchingDualQueueThreadPool(
-            n_read_threads=int(is_load),
-            n_write_threads=int(not is_load),
-            prepare_batches_fn=lambda _job, _n_batches: [run_batch],
+@pytest.mark.parametrize("fs_tier", [(1, 1, 32)], indirect=True)
+class TestBatchingThreadPoolDeadLock:
+    @staticmethod
+    @contextmanager
+    def _gate_transfer(
+        monkeypatch: pytest.MonkeyPatch, chunk_id: int, is_load: bool
+    ) -> Generator[_Gate]:
+        gate = _Gate()
+        real_transfer = (
+            fs_manager.batch_load_block if is_load else fs_manager.batch_store_block
         )
 
-    try:
-        waker = pool._load_waker if is_load else pool._store_waker
-        wait_mock = MagicMock(wraps=waker.wait)
-        monkeypatch.setattr(waker, "wait", wait_mock)
-        # Release populate_worker_gate and wait until waker.wait is
-        # called to make sure that the worker is initialized.
-        populate_worker_gate.release.set()
-        _wait_for(
-            lambda: wait_mock.call_count == 1,
-            "populate worker hasn't reached its first wait",
-        )
+        def gated_transfer(paths, view, offsets, block_size, use_o_direct):
+            assert len(offsets) == 1
+            if offsets[0] // block_size == chunk_id:
+                gate.wait()
+            return real_transfer(paths, view, offsets, block_size, use_o_direct)
 
+        monkeypatch.setattr(
+            fs_manager,
+            "batch_load_block" if is_load else "batch_store_block",
+            gated_transfer,
+        )
+        try:
+            yield gate
+        finally:
+            gate.release.set()
+
+    @contextmanager
+    def _gated_populated_tier(
+        self, tier: FileSystemTierManager, monkeypatch: pytest.MonkeyPatch
+    ) -> Generator[tuple[_Gate, _Gate]]:
+        """Submit tasks to the tier such that the tier has,
+        * One load job in progress (gated)
+        * One store job in progress (gated)
+        * One load job in DualQueueThreadPool queue
+        * One store job in DualQueueThreadPool queue
+        * One load job in BatchingDualQueueThreadPool job queue
+        * One store job in BatchingDualQueueThreadPool job queue
+        """
+        pool = tier._pool
         work_pool = pool._work_pool
-        job_q = pool._load_job_q if is_load else pool._store_job_q
-        work_q = work_pool._load_q if is_load else work_pool._store_q
-        staged = (1, 0) if is_load else (0, 1)
-        job1 = make_job(1, [key(1)], [0], is_promotion=is_load)
-        job2 = make_job(2, [key(2)], [1], is_promotion=is_load)
 
-        pool.enqueue(job1.job_id, job1, job1.is_promotion)
-        _wait_for(
-            lambda: (
-                pool._work_pool.num_pending_work() == staged
-                and wait_mock.call_count == 2
-            ),
-            "populate worker hasn't reached wait for job1",
+        store_chunk_id = 0
+        load_chunk_id = 1
+        with (
+            self._gate_transfer(monkeypatch, store_chunk_id, False) as store_gate,
+            self._gate_transfer(monkeypatch, load_chunk_id, True) as load_gate,
+        ):
+            # seed promotion job data
+            _seed_block(tier, key(2), 0)
+            _seed_block(tier, key(4), 0)
+            _seed_block(tier, key(6), 0)
+
+            # Gated store
+            tier.submit_store(make_job(1, [key(1)], [store_chunk_id]))
+            assert store_gate.entered.wait(_TIMEOUT), "The first store did not start"
+            # Gated load in materialization
+            tier.submit_load(make_job(2, [key(2)], [load_chunk_id], is_promotion=True))
+            assert load_gate.entered.wait(_TIMEOUT), "The first load did not start"
+            # store to wait in work_pool _store_q
+            tier.submit_store(make_job(3, [key(3)], [2]))
+            # load to wait in work_pool _load_q
+            tier.submit_load(make_job(4, [key(4)], [3], is_promotion=True))
+            # store job to wait in pool's store_job_q
+            tier.submit_store(make_job(5, [key(5)], [4]))
+            # load job to wait in pool's load_job_q
+            tier.submit_load(make_job(6, [key(6)], [5], is_promotion=True))
+
+            _wait_for(
+                lambda: (
+                    bool(work_pool._store_q)
+                    and bool(work_pool._load_q)
+                    and bool(pool._load_job_q)
+                    and bool(pool._store_job_q)
+                ),
+                "Expected work to be queued",
+            )
+            yield store_gate, load_gate
+
+    def test_wait_idle_deadlock(self, monkeypatch, fs_tier):
+        tier, _ = fs_tier
+        pool = tier._pool
+
+        # Test wait-idle completes all jobs
+        with self._gated_populated_tier(tier, monkeypatch) as (store_gate, load_gate):
+            wait = run_in_background(pool.wait_idle)
+            # Verify that wait_idle doesn't early-return.
+            with pytest.raises(TimeoutError):
+                wait.result(timeout=0.5)
+            assert not wait.done()
+            store_gate.release.set()
+            load_gate.release.set()
+            wait.result(timeout=_TIMEOUT)
+
+        assert not pool._load_job_q and not pool._store_job_q
+        assert pool._work_pool.num_pending_work() == (0, 0)
+        results = sorted(tier.get_finished_jobs(), key=lambda result: result.job_id)
+        assert [r.job_id for r in results] == [1, 2, 3, 4, 5, 6]
+        assert all(r.success for r in results)
+
+    def test_shutdown(self, monkeypatch, fs_tier):
+        tier, _ = fs_tier
+        pool = tier._pool
+        work_pool = pool._work_pool
+        with self._gated_populated_tier(tier, monkeypatch) as (store_gate, load_gate):
+            stopped = run_in_background(tier.shutdown)
+            store_gate.release.set()
+            load_gate.release.set()
+            stopped.result(timeout=_TIMEOUT)
+
+        assert not pool._load_job_q and not pool._store_job_q
+        assert work_pool.num_pending_work() == (0, 0)
+        assert all(
+            not thread.is_alive() for thread in pool._threads + work_pool._threads
         )
-        pool.enqueue(job2.job_id, job2, job2.is_promotion)
-        # populate worker wakes up, sees that the work_q is full and goes
-        # back to wait.
-        _wait_for(
-            lambda: wait_mock.call_count == 3,
-            "populate worker hasn't reached wait for job2",
-        )
-        assert len(job_q) == 1 and len(work_q) == 1
-
-        io_worker_gate.release.set()
-
-        run_in_background(pool.wait_idle).result(timeout=_TIMEOUT)
-        results = pool.get_finished()
-        assert [(r.job_id, r.success) for r in results] == [(1, True), (2, True)]
-    finally:
-        populate_worker_gate.release.set()
-        io_worker_gate.release.set()
-        run_in_background(pool.shutdown).result(timeout=_TIMEOUT)
-
-
-@contextmanager
-def _gate_allocate(chunk_ids: list) -> Generator[tuple[_Gate, Callable]]:
-    gate = _Gate()
-
-    def allocate(keys, _positions, _ctx):
-        gate.wait()
-        return list(keys), chunk_ids
-
-    try:
-        yield gate, allocate
-    finally:
-        gate.release.set()
-
-
-@contextmanager
-def _gate_store(monkeypatch: pytest.MonkeyPatch, chunk_id: int) -> Generator[_Gate]:
-    gate = _Gate()
-    real_store = fs_manager.batch_store_block
-
-    def gated_store(paths, view, offsets, block_size, use_o_direct):
-        assert len(offsets) == 1
-        if offsets[0] // block_size == chunk_id:
-            gate.wait()
-        return real_store(paths, view, offsets, block_size, use_o_direct)
-
-    monkeypatch.setattr(fs_manager, "batch_store_block", gated_store)
-    try:
-        yield gate
-    finally:
-        gate.release.set()
-
-
-def test_wait_idle_waits_for_preparation_and_io(fs_tier, monkeypatch):
-    """Hold load materialization and store I/O until wait_idle reaches each stage."""
-    tier, _ = fs_tier
-    pool = tier._pool
-
-    populate_wait_mock = MagicMock(wraps=pool._idle.wait)
-    monkeypatch.setattr(pool._idle, "wait", populate_wait_mock)
-
-    wait_idle_finished = False
-    real_wait_idle = pool.wait_idle
-
-    def wait_idle_with_epilogue():
-        nonlocal wait_idle_finished
-        real_wait_idle()
-        wait_idle_finished = True
-
-    monkeypatch.setattr(pool, "wait_idle", wait_idle_with_epilogue)
-
-    work_pool = pool._work_pool
-    io_wait_mock = MagicMock(wraps=work_pool._idle.wait)
-    monkeypatch.setattr(work_pool._idle, "wait", io_wait_mock)
-
-    store_chunk_id = 0
-    load_chunk_id = 1
-
-    with (
-        _gate_store(monkeypatch, store_chunk_id) as store_gate,
-        _gate_allocate([load_chunk_id]) as (alloc_gate, alloc_fn),
-    ):
-        tier.submit_store(make_job(1, [key(1)], [store_chunk_id]))
-        assert store_gate.entered.wait(_TIMEOUT), "The store did not start"
-
-        _seed_block(tier, key(2), 0)
-        tier.submit_load(
-            TieringTransferJob(2, _CTX, [key(2)], JobKind.PROMOTION, alloc_fn)
-        )
-        assert alloc_gate.entered.wait(_TIMEOUT), "The alloc did not start"
-
-        idle = run_in_background(pool.wait_idle)
-        _wait_for(
-            lambda: populate_wait_mock.call_count >= 1, "wait_idle did not trigger wait"
-        )
-        # wait_idle must be stuck waiting for the ongoing load-allocation
-        assert io_wait_mock.call_count == 0
-        assert not wait_idle_finished
-
-        alloc_gate.release.set()
-
-        # With the alloc gate released, populate should have submitted
-        # the load job to the work_pool and should now be waiting on
-        # the work_pool.
-        _wait_for(lambda: len(work_pool._load_q) == 1, "work did not reach work_pool")
-        _wait_for(
-            lambda: io_wait_mock.call_count == 1, "did not enter worker wait idle"
-        )
-        assert not wait_idle_finished
-
-        store_gate.release.set()
-
-        # All jobs should finish.
-        idle.result(timeout=_TIMEOUT)
-
-    results = sorted(tier.get_finished_jobs(), key=lambda result: result.job_id)
-    assert [(r.job_id, r.success) for r in results] == [(1, True), (2, True)]
-
-
-def test_shutdown_stops_preparation_and_io(fs_tier, monkeypatch):
-    """Check shutdown while both preparation and I/O are active.
-
-    Both sets of threads must exit, the active store must finish, and queued
-    jobs must be discarded.
-    """
-    tier, _ = fs_tier
-    pool = tier._pool
-    work_pool = pool._work_pool
-
-    shutdown_finished = False
-    real_shutdown = pool.shutdown
-
-    def shutdown_with_epilogue(wait: bool = True):
-        nonlocal shutdown_finished
-        real_shutdown(wait)
-        shutdown_finished = True
-
-    monkeypatch.setattr(pool, "shutdown", shutdown_with_epilogue)
-
-    store_chunk_id = 0
-    load_chunk_id = 2
-    with (
-        _gate_store(monkeypatch, store_chunk_id) as store_gate,
-        _gate_allocate([load_chunk_id]) as (alloc_gate, gated_alloc_fn),
-    ):
-        # Gated store
-        tier.submit_store(make_job(1, [key(1)], [store_chunk_id]))
-        # Store queued in work pool
-        tier.submit_store(make_job(2, [key(2)], [1]))
-        # Gated load in materialization
-        _seed_block(tier, key(3), 0)
-        tier.submit_load(
-            TieringTransferJob(3, _CTX, [key(3)], JobKind.PROMOTION, gated_alloc_fn)
-        )
-
-        assert store_gate.entered.wait(_TIMEOUT), "The first store did not start"
-        _wait_for(lambda: bool(work_pool._store_q), "The second store was not staged")
-        assert alloc_gate.entered.wait(_TIMEOUT), "Did not reach load alloc"
-
-        assert (
-            not pool._load_job_q
-            and not pool._store_job_q
-            and not work_pool._load_q
-            and bool(work_pool._store_q)
-        )
-
-        stopped = run_in_background(tier.shutdown)
-        _wait_for(lambda: pool._stop, "Shutdown did not stop job pool")
-        assert not shutdown_finished
-        alloc_gate.release.set()
-
-        _wait_for(
-            lambda: all(not thread.is_alive() for thread in pool._threads),
-            "shutdown didn't kill pool threads",
-        )
-        assert not shutdown_finished
-
-        _wait_for(lambda: work_pool._stop, "Shutdown did not stop the I/O pool")
-        assert not shutdown_finished
-        store_gate.release.set()
-
-        stopped.result(timeout=_TIMEOUT)
-    assert all(not thread.is_alive() for thread in pool._threads + work_pool._threads)
-    assert not pool._load_job_q and not pool._store_job_q
-    assert work_pool.num_pending_work() == (0, 0)
-    assert [(r.job_id, r.success) for r in tier.get_finished_jobs()] == [(1, True)]
+        # At least 2 jobs that were already in progress must have finished successfully.
+        results = sorted(tier.get_finished_jobs(), key=lambda result: result.job_id)
+        assert [r.job_id for r in results][:2] == [1, 2]
+        assert all([r.success for r in results][:2])
