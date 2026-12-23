@@ -325,18 +325,17 @@ class FileSystemTierManager(SecondaryTierManager):
             return LookupResult.RETRY
         return LookupResult.HIT if result else LookupResult.MISS
 
-    def _submit(self, job_metadata: TransferJob) -> None:
-        record = _JobRecord(job_metadata)
-        self._job_records[job_metadata.job_id] = record
-        self._pool.enqueue(job_metadata.job_id, job_metadata, job_metadata.is_promotion)
-
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
-        return self._submit(job_metadata)
+        job_id = job_metadata.job_id
+        self._job_records[job_id] = _JobRecord(job_metadata)
+        self._pool.enqueue_store(job_id, job_metadata)
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
-        return self._submit(job_metadata)
+        job_id = job_metadata.job_id
+        self._job_records[job_id] = _JobRecord(job_metadata)
+        self._pool.enqueue_load(job_id, job_metadata)
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:

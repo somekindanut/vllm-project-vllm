@@ -236,11 +236,10 @@ class DualQueueThreadPool(Generic[_JobIdT]):
 
 
 class BatchingDualQueueThreadPool(Generic[_JobIdT, _JobT]):
-    """Receives a prepare_batch_fn from the caller that inputs a TransferJob
-    and returns a set of Callables that is eventually submitted to the
-    DualQueueThreadPool. The submission to DualQueueThreadPool is throttled
-    to achieve on-demand materialization, governed by refill thresholds defined in
-    the constructor.
+    """Receives a prepare_batch_fn from the caller that inputs a _JobT and returns
+    a set of Callables that is eventually submitted to the  DualQueueThreadPool.
+    The submission to DualQueueThreadPool is throttled to achieve on-demand
+    materialization, governed by refill thresholds defined in the constructor.
     """
 
     BatchFn = Callable[[], None]
@@ -301,7 +300,7 @@ class BatchingDualQueueThreadPool(Generic[_JobIdT, _JobT]):
         ):
             self._store_waker.set()
 
-    def enqueue(self, job_id: _JobIdT, job: _JobT, is_load: bool) -> None:
+    def _enqueue(self, job_id: _JobIdT, job: _JobT, is_load: bool) -> None:
         with self._lock:
             self._inflight_jobs += 1
             if is_load:
@@ -310,6 +309,12 @@ class BatchingDualQueueThreadPool(Generic[_JobIdT, _JobT]):
             else:
                 self._store_job_q.append((job_id, job))
                 self._store_waker.set()
+
+    def enqueue_load(self, job_id: _JobIdT, job: _JobT) -> None:
+        self._enqueue(job_id, job, is_load=True)
+
+    def enqueue_store(self, job_id: _JobIdT, job: _JobT) -> None:
+        self._enqueue(job_id, job, is_load=False)
 
     def wait_idle(self) -> None:
         with self._idle:
