@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from vllm.config import VllmConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.renderers.chat_utils import (
     ChatCompletionMessageParam,
     ConversationMessage,
@@ -37,7 +38,21 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def continues_chat_message(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+    ) -> bool:
+        # vLLM rejects V4 continuation despite upstream support for wo_eos.
+        # https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash/blob/60d8d70770c6776ff598c94bb586a859a38244f1/encoding/encoding_dsv4.py#L350-L361
+        return False
+
     def _apply_chat_template(self, *args, **kwargs):
+        if kwargs.get("continue_final_message"):
+            raise VLLMValidationError(
+                "DeepSeek V4 renderer does not support continue_final_message",
+                parameter="continue_final_message",
+            )
         return self.get_tokenizer().apply_chat_template(*args, **kwargs), None
 
     def _build_prompt(self, rendered, mm_data, mm_uuids) -> DictPrompt:
@@ -116,6 +131,15 @@ class DeepseekV4Renderer(BaseHfRenderer[DeepseekV4Tokenizer]):
 
 
 class DeepseekV41Renderer(DeepseekV4Renderer):
+    def continues_chat_message(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+    ) -> bool:
+        # vLLM maps assistant continuation to the V4.1 encoder's wo_eos branch.
+        # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/encoding/encoding.py#L697-L708
+        return params.continue_final_message
+
     def _apply_chat_template(self, *args, **kwargs):
         image_order: list[int] = []
         kwargs["image_order"] = image_order

@@ -12,8 +12,10 @@ import pytest
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, pre_tokenizers
 from transformers import TokenizersBackend
 
+from tests.config_utils import create_test_vllm_config
 from vllm.renderers.intellect4 import (
     HfBackedIntellect4Tokenizer,
+    Intellect4Renderer,
     resolve_request_depth,
 )
 from vllm.renderers.intellect4_encoding import (
@@ -22,6 +24,7 @@ from vllm.renderers.intellect4_encoding import (
     render_intellect4_messages,
     resolve_depth,
 )
+from vllm.renderers.params import ChatParams
 
 EOS = "<｜end▁of▁sentence｜>"
 _CHARS = [chr(c) for c in range(32, 127)] + ["\n", "｜", "°", "é"]
@@ -74,6 +77,20 @@ WEATHER_TOOL = {
         },
     },
 }
+
+
+class TestContinuation:
+    """Native encoding starts a new model turn even without a generation prompt."""
+
+    def test_disabled_generation_prompt_still_starts_new_turn(self):
+        renderer = Intellect4Renderer(create_test_vllm_config(), HF_TOKENIZER)
+        try:
+            params = ChatParams(chat_template_kwargs={"add_generation_prompt": False})
+            assert not renderer.continues_chat_message(
+                [{"role": "user", "content": "hi"}], params
+            )
+        finally:
+            renderer.shutdown()
 
 
 class TestRender:

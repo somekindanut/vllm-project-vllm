@@ -32,6 +32,7 @@ from .inkling_encoding import (
     DEFAULT_REASONING_EFFORT,
     OPTIONAL_SPECIAL_TOKENS,
     SPECIAL_TOKEN_SPELLINGS,
+    continuation_prefix,
     render_inkling2_messages,
     render_inkling_messages,
 )
@@ -134,6 +135,22 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
             self.get_tokenizer(), split_special_tokens=self._is_inkling2
         )
         self._render_async = make_async(self._render, executor=self._executor)
+
+    def continues_chat_message(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+    ) -> bool:
+        # Both templates close assistant turns. Only the vLLM Inkling2 encoder
+        # can leave a plain-text assistant prefix open.
+        # https://huggingface.co/thinkingmachines/Inkling/blob/828496eeae4c243ff1a22f7f28ff83694f2f7bc9/chat_template.jinja#L117-L129
+        # https://huggingface.co/thinkingmachines/Inkling-2-Small/blob/885d78bfca61a7e9a498e33cfa7ad35850533b8c/chat_template.jinja#L124-L129
+        return (
+            self._is_inkling2
+            and params.continue_final_message
+            and bool(messages)
+            and continuation_prefix(messages[-1]) is not None
+        )
 
     def _render(
         self,
