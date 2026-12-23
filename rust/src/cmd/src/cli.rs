@@ -40,7 +40,8 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_managed_engine::ManagedEngineConfig;
 use vllm_managed_engine::cli::{
-    ManagedEngineArgs, parse_human_readable_int, repartition_managed_engine_args,
+    ManagedEngineArgs, normalize_python_long_flag_names, parse_human_readable_int,
+    repartition_managed_engine_args,
 };
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
@@ -103,7 +104,10 @@ impl Cli {
         I: IntoIterator<Item = T>,
         T: Into<OsString>,
     {
-        let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
+        let mut args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
+        if args.get(1).is_some_and(|arg| arg == "bench") {
+            args = normalize_python_long_flag_names(args);
+        }
         let repartitioned_args = repartition_managed_engine_args::<Self>(&args, Some("serve"))?;
         <Self as Parser>::try_parse_from(&repartitioned_args).inspect(|cli| {
             if let Command::Serve(serve) = &cli.command

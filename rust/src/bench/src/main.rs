@@ -7,6 +7,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
+use vllm_managed_engine::cli::normalize_python_long_flag_names;
 use vllm_tracing::{LogFormatter, LogLevel};
 
 #[derive(Parser)]
@@ -31,7 +32,7 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_python_long_flag_names(std::env::args_os()));
     vllm_bench::prepare_process();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
