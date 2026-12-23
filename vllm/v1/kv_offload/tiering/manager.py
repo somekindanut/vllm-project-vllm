@@ -816,6 +816,10 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_update_plan_sources(job_metadata, failed_keys | already_in_primary)
 
         if successful_keys:
+            if completed_job.source_tps:
+                self.primary_tier.set_chunk_source_tps(
+                    successful_keys, completed_job.source_tps
+                )
             self.primary_tier.complete_write(
                 successful_keys,
                 transfer_job.positions,
