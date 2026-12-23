@@ -629,6 +629,9 @@ class SimpleCPUOffloadScheduler:
         free_queue = gpu_pool.free_block_queue
         cpu_pool = self.cpu_block_pool
         num_cpu_free = cpu_pool.get_num_free_blocks()
+        # The free queue includes evictable CPU hits. When the window may
+        # exceed capacity, budget each such slot once, including across aliases.
+        reserved: set[int] | None = set() if num_cpu_free < self._target_free else None
 
         gpu_ids: list[int] = []
 
@@ -637,13 +640,19 @@ class SimpleCPUOffloadScheduler:
                 break
 
             bhash = node.block_hash
+            if bhash is None or node.is_null:
+                continue
 
-            if (
-                bhash is not None
-                and not node.is_null
-                and cpu_pool.cached_block_hash_to_block.get_one_block(bhash) is None
-            ):
+            cpu_block = cpu_pool.cached_block_hash_to_block.get_one_block(bhash)
+            if cpu_block is None:
                 gpu_ids.append(node.block_id)
+            elif (
+                reserved is not None
+                and cpu_block.ref_cnt == 0
+                and cpu_block.block_id not in reserved
+            ):
+                reserved.add(cpu_block.block_id)
+                num_cpu_free -= 1
 
         # Batch-allocate CPU blocks.
         if gpu_ids:

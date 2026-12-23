@@ -1474,6 +1474,38 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
     gpu_pool.free_blocks(fillers)
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("capacity", [4, 8])
+def test_lazy_small_cpu_tier_settles(capacity: int) -> None:
+    """Count CPU hits even when part of the lazy window is still in flight."""
+    fix = make_scheduler(num_cpu_blocks=capacity + 1, num_gpu_blocks=13, lazy=True)
+    sched, pool = fix.scheduler, fix.gpu_block_pool
+    active = make_scheduler_output({"req": 64})
+    idle = make_scheduler_output({})
+
+    # Four uncached blocks precede four cached ones in the eight-block window.
+    blocks = _allocate_gpu_blocks(pool, make_request(8), 8)
+    pool.free_blocks(blocks[:4])
+    first = sched.build_connector_meta(active)
+    assert len(first.store_gpu_blocks) == 4
+
+    # Fill the remaining CPU slots before the first completion arrives.
+    last = _allocate_gpu_blocks(pool, make_request(4), 4)
+    pool.free_blocks(blocks[4:] + last)
+    second = sched.build_connector_meta(active)
+    assert len(second.store_gpu_blocks) == capacity - 4
+    simulate_store_completion(sched, first.store_event)
+
+    # The only allocatable CPU blocks now hold the first four hits.
+    assert not sched.build_connector_meta(idle).store_gpu_blocks
+    if second.store_event >= 0:
+        simulate_store_completion(sched, second.store_event)
+    assert not sched.build_connector_meta(idle).store_gpu_blocks
+    assert not sched.has_pending_stores()
+    assert pool.get_num_free_blocks() == 12
+    assert get_cpu_free_blocks(sched) == capacity
+
+
 # ---------------------------------------------------------------------------
 # Test 3: LRU eviction order
 # ---------------------------------------------------------------------------
