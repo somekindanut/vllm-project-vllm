@@ -21,10 +21,10 @@ replicated, and splitting those as well gained another 0.3% there.
 
 import torch
 
+from vllm.models.deepseek_v41.indexer_metadata import DeepseekV41IndexerMetadataBuilder
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
 )
 
@@ -57,7 +57,7 @@ def prefill_row_shard(
     )
 
 
-class HopperIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+class HopperIndexerMetadataBuilder(DeepseekV41IndexerMetadataBuilder):
     """The stock indexer metadata, with prefill rows split over the TP ranks
     from `ROW_SHARD_MIN_WORK`."""
 
@@ -71,8 +71,14 @@ class HopperIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         work is large enough."""
         metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
         prefill = metadata.prefill
+        if (
+            prefill is None
+            # ShardQ already gave this rank its own rows; do not split them again.
+            or prefill.shardq_gather_indices is not None
+        ):
+            return metadata
         tp_size = self.vllm_config.parallel_config.tensor_parallel_size
-        if prefill is None or not prefill_row_sharding_supported(
+        if not prefill_row_sharding_supported(
             self.vllm_config, self.dcp_world_size, self.use_pcp, tp_size
         ):
             return metadata

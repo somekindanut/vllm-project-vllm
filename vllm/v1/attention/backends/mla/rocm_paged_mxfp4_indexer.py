@@ -20,6 +20,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.indexer_metadata import DeepseekV41IndexerMetadataBuilder
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import (
@@ -582,7 +583,9 @@ class RocmMxfp4IndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
         return metadata
 
 
-class DeepseekV41RocmMxfp4IndexerMetadataBuilder(RocmMxfp4IndexerMetadataBuilder):
+class DeepseekV41RocmMxfp4IndexerMetadataBuilder(
+    RocmMxfp4IndexerMetadataBuilder, DeepseekV41IndexerMetadataBuilder
+):
     """DeepSeek-V4.1's two-level indexer: sets the candidate block size the
     base plans with and, with `indexer_sparse_logits`, adds the consumers'
     gathers."""

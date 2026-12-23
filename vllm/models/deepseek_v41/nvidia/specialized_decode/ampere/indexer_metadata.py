@@ -22,13 +22,13 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
+from vllm.models.deepseek_v41.indexer_metadata import DeepseekV41IndexerMetadataBuilder
 from vllm.triton_utils import triton
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla.compressor_utils import get_compressed_slot_mapping
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
-    DeepseekV32IndexerMetadataBuilder,
     DeepseekV41IndexerBackend,
     build_prefill_chunk_metadata,
 )
@@ -52,7 +52,7 @@ logger = init_logger(__name__)
 _ROW_SHARD_MIN_WORK = 1 << 22
 
 
-class AmpereIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
+class AmpereIndexerMetadataBuilder(DeepseekV41IndexerMetadataBuilder):
     """The stock indexer metadata on the MXFP4 cache, with one decode row per
     token and no DeepGEMM schedule."""
 
