@@ -119,7 +119,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_plan import 
     pair_transfer_layers,
     plan_layer_copies,
     plan_transfer_descriptors,
-    validate_region_mapped_layout,
 )
 from vllm.distributed.parallel_state import (
     get_pcp_group,
@@ -2200,20 +2199,6 @@ class MooncakeConnectorWorker:
             for req_id, send in ready_reqs
         ]
         return plan_transfer_descriptors(requests, plan)
-
-    def _validate_region_mapped_layout(
-        self,
-        producer: _TransferLayout,
-        consumer: _TransferLayout,
-        pairs: list[tuple[TransferRegion, TransferRegion]],
-    ) -> None:
-        validate_region_mapped_layout(
-            use_mla=self.use_mla,
-            layer_specs=self._layer_specs,
-            producer=producer,
-            consumer=consumer,
-            pairs=pairs,
-        )
 
     def _bind_sender_thread_device(self) -> None:
         """ThreadPoolExecutor initializer — binds each pool thread to the
