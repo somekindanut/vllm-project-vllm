@@ -138,7 +138,8 @@ def test_short_step_stays_head_sharded(tp_rank):
 
 
 def test_step_at_min_tokens_splits(tp_rank):
-    """At the V4.1 internal step floor the split starts to pay."""
+    """A request at the V4.1 internal step floor reaches the split; the
+    4K/8K performance crossover is still being re-measured."""
     cm = _metadata([3072], [3072])
     assert dsv41_shardq.build_dsv41_shardq(cm, _config(), CPU) is not None
 
@@ -270,7 +271,8 @@ def test_every_rank_takes_the_same_decision(tp_rank):
 
 
 def test_width_check_rejects_narrow_runs(tp_rank):
-    """The shared query length must leave every chunk wider than a decode."""
+    """Use a synthetic large TP to isolate the shared width formula; at TP=4
+    the per-request floors normally reject narrow runs first."""
     split = SimpleNamespace(num_tokens_per_rank=np.ones(1000, dtype=np.int64))
     config = _config()
     narrow = _metadata([3500], [3500])
