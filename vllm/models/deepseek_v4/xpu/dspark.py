@@ -14,7 +14,9 @@ import regex as re
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
@@ -34,11 +36,21 @@ from vllm.model_executor.models.qwen3_dspark import (
     DSparkMarkovHead,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
+    sp_all_gather,
+    sp_padding_mask,
+    sp_shard,
+)
 
 from .model import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
+    get_hc_sp_min_tokens,
+    is_dp_sp_enabled,
+    is_hc_sequence_parallel_enabled,
     make_deepseek_v4_expert_params_mapping,
+    update_hc_sp_state,
 )
 
 logger = init_logger(__name__)
@@ -79,6 +91,13 @@ class DSparkDeepseekV4Model(nn.Module):
         self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         current_vllm_config = get_current_vllm_config()
+        self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(
+            current_vllm_config
+        )
+        self.use_sequence_parallel = self.use_hc_sequence_parallel and is_dp_sp_enabled(
+            current_vllm_config
+        )
+        self.hc_sp_min_tokens = get_hc_sp_min_tokens(current_vllm_config)
         self.layers = nn.ModuleList(
             [
                 DeepseekV4DecoderLayer(
@@ -166,6 +185,21 @@ class DSparkDeepseekV4Model(nn.Module):
         # Expand to hc_mult copies for hyper-connections ([T, H] -> [T, hc, H]).
         hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
 
+        full_num_tokens = positions.shape[0]
+        hc_sp_active = self.use_sequence_parallel or is_sequence_parallel_active(
+            self.use_hc_sequence_parallel, full_num_tokens, self.hc_sp_min_tokens
+        )
+        update_hc_sp_state(hc_sp_active, full_num_tokens)
+        if self.use_sequence_parallel:
+            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+                forward_context = get_forward_context()
+                forward_context.is_padding = sp_padding_mask(
+                    forward_context.is_padding, hidden_states
+                )
+            input_ids = sp_shard(input_ids)
+        if hc_sp_active:
+            hidden_states = sp_shard(hidden_states)
+
         residual = post_mix = res_mix = None
         for layer in self.layers:
             hidden_states, residual, post_mix, res_mix = layer(
@@ -178,6 +212,8 @@ class DSparkDeepseekV4Model(nn.Module):
             )
         # mhc_post: merge hyper-connection copies
         hidden_states = self.mhc_post_op(hidden_states, residual, post_mix, res_mix)
+        if hc_sp_active:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         # hc_head: reduces hc copies; return pre-norm head hidden
         hidden_states = self.hc_head_op(
             hidden_states,

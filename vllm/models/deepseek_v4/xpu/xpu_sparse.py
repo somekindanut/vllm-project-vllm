@@ -13,6 +13,9 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
+from vllm.models.common.ops.xpu.ag_gemm import get_ag_gemm
+from vllm.models.common.ops.xpu.gemm_rs import get_gemm_rs
 from vllm.models.deepseek_v4.attention import DeepseekV4Attention
 from vllm.models.deepseek_v4.common.ops import (
     combine_topk_swa_indices,
@@ -84,6 +87,48 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             super().__init__(*args, **kwargs)
         finally:
             torch.cuda.Event = _orig_event  # type: ignore[misc]
+        # Fuse AG+GEMM on fused_wqa_wkv only when no other branch consumes
+        # hidden_states (SWA-only layers). Layers with compressor/indexer
+        # gather hidden_states once and share it across all input projections.
+        self.ag_gemm = (
+            get_ag_gemm(self.fused_wqa_wkv)
+            if self.compressor is None and self.indexer is None
+            else None
+        )
+        self.gemm_rs = get_gemm_rs(self.wo_b)
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        extra = get_forward_context().additional_kwargs
+        if not (extra and extra.get("hc_sp_active", False)):
+            return super().forward(positions, hidden_states, llama_4_scaling)
+
+        full_num_tokens = extra["full_num_tokens"]
+        if self.ag_gemm is None:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            return super().forward(positions, hidden_states, llama_4_scaling)
+
+        attn_out = self._alloc_attn_out(full_num_tokens, hidden_states)
+        qr_kv = self.ag_gemm(hidden_states, full_num_tokens)
+        qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
+        self._prepare_and_attn(
+            hidden_states,
+            qr,
+            kv,
+            qr_scale,
+            None,
+            None,
+            None,
+            positions,
+            attn_out,
+        )
+        if isinstance(attn_out, torch.Tensor):
+            attn_out = attn_out[:, : self.n_local_heads, :]
+        return self._o_proj(attn_out, positions)
 
     def _fused_qnorm_rope_kv_insert(self, q, kv, positions, attn_metadata):
         from typing import cast
@@ -149,7 +194,11 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             None,
         )
 
-        return self.wo_b(z.transpose(0, 1).flatten(1))
+        flat_z = z.transpose(0, 1).flatten(1)
+        extra = get_forward_context().additional_kwargs
+        if extra and extra.get("hc_sp_active", False):
+            return self.gemm_rs(flat_z)
+        return self.wo_b(flat_z)
 
     def forward_mqa(
         self,

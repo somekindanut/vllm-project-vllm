@@ -18,7 +18,9 @@ import regex as re
 import torch
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_mapping
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -32,6 +34,12 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.deepseek_mtp import SharedHead
 from vllm.model_executor.models.deepseek_v2 import get_spec_layer_idx_from_weight_name
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.models.common.ops.sequence_parallel import (
+    is_sequence_parallel_active,
+    sp_all_gather,
+    sp_padding_mask,
+    sp_shard,
+)
 from vllm.models.deepseek_v4.common.ops.fused_mtp_input_rmsnorm import (
     _FUSED_MTP_INPUT_RMSNORM_KERNEL,
     _MTP_SHARED_HEAD_RMSNORM_KERNEL,
@@ -41,7 +49,11 @@ from vllm.sequence import IntermediateTensors
 
 from .model import (
     DeepseekV4DecoderLayer,
+    get_hc_sp_min_tokens,
+    is_dp_sp_enabled,
+    is_hc_sequence_parallel_enabled,
     make_deepseek_v4_expert_params_mapping,
+    update_hc_sp_state,
 )
 
 logger = init_logger(__name__)
@@ -120,6 +132,11 @@ class DeepSeekV4MultiTokenPredictorLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
         )
+        self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+        self.use_sequence_parallel = self.use_hc_sequence_parallel and is_dp_sp_enabled(
+            vllm_config
+        )
+        self.hc_sp_min_tokens = get_hc_sp_min_tokens(vllm_config)
 
         self.hc_head_op = HCHeadOp()
 
@@ -155,12 +172,30 @@ class DeepSeekV4MultiTokenPredictorLayer(nn.Module):
         hidden_states = self.h_proj(previous_hidden_states) + self.e_proj(
             inputs_embeds
         ).unsqueeze(-2)
+        full_num_tokens = positions.shape[0]
+        hc_sp_active = self.use_sequence_parallel or is_sequence_parallel_active(
+            self.use_hc_sequence_parallel, full_num_tokens, self.hc_sp_min_tokens
+        )
+        update_hc_sp_state(hc_sp_active, full_num_tokens)
+        if (
+            self.use_sequence_parallel
+            and envs.VLLM_MOE_SKIP_PADDING
+            and is_forward_context_available()
+        ):
+            forward_context = get_forward_context()
+            forward_context.is_padding = sp_padding_mask(
+                forward_context.is_padding, hidden_states
+            )
+        if hc_sp_active:
+            hidden_states = sp_shard(hidden_states)
         hidden_states, residual, post_mix, res_mix = self.mtp_block(
             positions=positions, x=hidden_states, input_ids=None
         )
         hidden_states = self.mtp_block.hc_post(
             hidden_states, residual, post_mix, res_mix
         )
+        if hc_sp_active:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         # Return the flat pre-hc_head residual so it can be re-fed as the
         # next spec step's `previous_hidden_states` when
         # num_speculative_tokens > 1. hc_head is deferred to compute_logits.
