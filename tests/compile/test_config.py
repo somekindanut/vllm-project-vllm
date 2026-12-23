@@ -1679,6 +1679,56 @@ def test_get_inductor_factors_includes_configs():
     assert baseline != patched, "functorch config change was not reflected"
 
 
+@pytest.fixture(params=[False, True], ids=["simulated-reset", "aot"])
+def deterministic_aot(request, monkeypatch, fresh_vllm_cache):
+    # Set the flag before the spawned interpreter imports Inductor.
+    use_aot = request.param
+    monkeypatch.setenv("TORCHINDUCTOR_DETERMINISTIC", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0" if use_aot else "1")
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1" if use_aot else "0")
+    return use_aot
+
+
+@create_new_process_for_each_test("spawn")
+def test_inductor_determinism_survives_tracing(vllm_runner, deterministic_aot):
+    from torch._inductor import config as inductor_config
+
+    from vllm.compilation.passes.inductor_pass import CallableInductorPass
+
+    observed = []
+
+    def record_determinism(graph):
+        observed.append(inductor_config.deterministic)
+
+    assert inductor_config.deterministic
+    config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.NONE,
+        inductor_compile_config={
+            "post_grad_custom_post_pass": CallableInductorPass(record_determinism)
+        },
+    )
+
+    # Exercise the reset even on torch versions that preserve the flag.
+    reset = (
+        nullcontext()
+        if deterministic_aot
+        else inductor_config.patch(deterministic=False)
+    )
+    before = compilation_counter.num_aot_compiles
+    with (
+        reset,
+        vllm_runner(
+            "facebook/opt-125m",
+            compilation_config=config,
+            gpu_memory_utilization=0.4,
+        ),
+    ):
+        if deterministic_aot:
+            assert compilation_counter.num_aot_compiles > before
+        assert observed and all(observed)
+
+
 @pytest.mark.parametrize("deterministic", [False, True])
 @pytest.mark.parametrize("override", [None, False, True])
 def test_combo_kernel_benchmarking_respects_deterministic(deterministic, override):
@@ -1693,6 +1743,12 @@ def test_combo_kernel_benchmarking_respects_deterministic(deterministic, overrid
 
     assert config.inductor_compile_config["combo_kernels"] is True
     effective_deterministic = deterministic if override is None else override
+    if override is None and not deterministic:
+        assert "deterministic" not in config.inductor_compile_config
+    else:
+        assert (
+            config.inductor_compile_config["deterministic"] is effective_deterministic
+        )
     assert config.inductor_compile_config["benchmark_combo_kernel"] is (
         not effective_deterministic
     )
@@ -1719,6 +1775,8 @@ def test_combo_kernel_explicit_settings_preserved(deterministic, overrides):
 
     for key in ("combo_kernels", "benchmark_combo_kernel"):
         assert config.inductor_compile_config.get(key) == overrides.get(key)
+    if deterministic:
+        assert config.inductor_compile_config.get("deterministic") is True
 
 
 def test_combo_kernel_defaults_disabled_on_cpu():
