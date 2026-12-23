@@ -1027,6 +1027,11 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
     )
 
 
+def indexer_requires_uniform_decodes(vllm_config: VllmConfig) -> bool:
+    """Whether the indexer classifies decode requests by a uniform length."""
+    return not (_use_flattening(vllm_config) or _supports_varlen_paged_mqa_logits())
+
+
 def upload_shardq_indices(
     split: ShardQSplit, query_start_loc_cpu: torch.Tensor, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1131,6 +1136,9 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         self.reorder_batch_threshold = None
         self.use_flattening = _use_flattening(self.vllm_config)
         self.supports_varlen = _supports_varlen_paged_mqa_logits()
+        self.requires_uniform_decodes = indexer_requires_uniform_decodes(
+            self.vllm_config
+        )
         logger.info_once(
             "DSA indexer decode path: use_flattening=%s supports_varlen=%s "
             "(next_n=%d, use_fp4_cache=%s)",
@@ -1629,7 +1637,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=self.decode_threshold,
-                require_uniform=not (self.use_flattening or self.supports_varlen),
+                require_uniform=self.requires_uniform_decodes,
                 treat_short_extends_as_decodes=not common_attn_metadata.pcp_partitioned,
             )
         )
@@ -1669,8 +1677,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             )
             positions = shardq_gather_indices = None
             if split is not None:
-                # Tokens this builder counts as decodes stay in place there.
-                assert num_decode_tokens <= split.num_decode_tokens
+                # Eligibility guarantees the indexer and ShardQ split agree.
+                assert num_decode_tokens == split.num_decode_tokens
                 # Every rank scores every decode token in place, then its own
                 # tokens compactly, in the order the token-sharded attention
                 # reads them.

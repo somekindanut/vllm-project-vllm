@@ -24,12 +24,14 @@ def _config(min_tokens: int = 1024, topk: int = 512, num_spec: int = 0):
             num_speculative_tokens=num_spec,
             parallel_drafting=False,
             max_num_new_slots_for_drafting=num_spec,
+            enable_adaptive_verification=False,
         )
         if num_spec
         else None
     )
     return SimpleNamespace(
         speculative_config=speculative_config,
+        num_speculative_tokens=num_spec,
         attention_config=SimpleNamespace(
             sparse_mla_shard_q_min_tokens=min_tokens,
             sparse_mla_shard_q_min_avg_context=None,
@@ -287,6 +289,24 @@ def test_indexer_uses_the_shared_decode_boundary(monkeypatch, tp_rank):
         require_uniform=not (builder.use_flattening or builder.supports_varlen),
         treat_short_extends_as_decodes=True,
     ) == (1, 1, 3, 4096)
+
+
+def test_indexer_uniform_decode_boundary_mismatch_stays_head_sharded(
+    monkeypatch, tp_rank
+):
+    """Mixed decode lengths that the indexer splits differently disable ShardQ."""
+    from vllm.v1.attention.backends.mla import indexer as indexer_mod
+
+    monkeypatch.setattr(indexer_mod, "indexer_requires_uniform_decodes", lambda _: True)
+    config = _config(min_tokens=1024, topk=512, num_spec=1)
+    config.speculative_config.max_num_new_slots_for_drafting = 0
+
+    mixed = _metadata([32768, 32768, 32768], [2, 1, 4096])
+    assert shardq.build_shardq_split(mixed, config) is not None
+    assert dsv41_shardq.build_dsv41_shardq(mixed, config, CPU) is None
+
+    uniform = _metadata([32768, 32768, 32768], [2, 2, 4096])
+    assert dsv41_shardq.build_dsv41_shardq(uniform, config, CPU) is not None
 
 
 def test_every_rank_takes_the_same_decision(tp_rank):
