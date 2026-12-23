@@ -2453,8 +2453,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         placeholder payload so consumers can ignore it.
 
         Yields:
-            `BlockStored` or `BlockRemoved` events corresponding to
-            the underlying `OffloadingEvent` stream.
+            `BlockStored`, `BlockRemoved`, or `AllBlocksCleared` events
+            corresponding to the underlying `OffloadingEvent` stream.
 
         """
         if self._manager_results.events_stale:
