@@ -66,6 +66,7 @@ from vllm.renderers.inputs.preprocess import (
 )
 from vllm.renderers.metrics import observe_request_render_duration
 from vllm.renderers.types import ChatTemplateConfig
+from vllm.tool_parsers.utils import iter_response_function_tool_dicts
 from vllm.utils.mistral import is_mistral_tool_parser
 from vllm.utils.mistral import mt as _mt
 
@@ -424,6 +425,10 @@ class OnlineRenderer:
                 tool_server=tool_server,
             )
 
+        tool_choice_error = self._responses_tool_choice_error(request)
+        if tool_choice_error is not None:
+            return tool_choice_error
+
         if previous_messages is not None and any(
             isinstance(message, OpenAIMessage) for message in previous_messages
         ):
@@ -469,6 +474,55 @@ class OnlineRenderer:
             skip_mm_cache=skip_mm_cache,
         )
         return self._responses_render_result(messages, engine_inputs)
+
+    def _responses_tool_choice_error(
+        self, request: ResponsesRequest
+    ) -> ErrorResponse | None:
+        """Apply the chat endpoint's tool-choice contract to Responses.
+
+        `SimpleContext` only extracts function calls through a parser. Letting
+        `required` or a named function through without one would return the
+        raw tool-call text as an assistant message instead of the required
+        `function_call` item. Built-in tools such as web search do not need
+        the chat tool parser and are left alone.
+        """
+        tool_parser = self.parser.tool_parser_cls if self.parser is not None else None
+        if tool_parser is not None or self.renderer.is_mistral_tokenizer:
+            return None
+        tool_choice = request.tool_choice
+        if tool_choice in (None, "none"):
+            return None
+        if isinstance(tool_choice, str):
+            choice_type = tool_choice
+            choice_name = None
+        else:
+            choice_type = getattr(tool_choice, "type", None)
+            choice_name = getattr(tool_choice, "name", None)
+            if choice_type == "allowed_tools":
+                choice_type = getattr(tool_choice, "mode", None)
+        if choice_type not in ("auto", "required", "function", "custom"):
+            return None
+        if not iter_response_function_tool_dicts(request.tools):
+            return None
+        if choice_type == "auto":
+            if self.enable_auto_tools:
+                return None
+            return self.create_error_response(
+                '"auto" tool choice requires '
+                "--enable-auto-tool-choice and --tool-call-parser to be set",
+                err_type="invalid_request_error",
+                param="tool_choice",
+            )
+        choice_desc = (
+            '"required"'
+            if choice_type == "required"
+            else f'{choice_type} "{choice_name}"'
+        )
+        return self.create_error_response(
+            f"tool_choice={choice_desc} requires --tool-call-parser to be set",
+            err_type="invalid_request_error",
+            param="tool_choice",
+        )
 
     def _renders_tool_reference(self, tool_dicts: list[dict[str, Any]]) -> bool:
         """Whether the chat template renders `tool_reference` content parts.
