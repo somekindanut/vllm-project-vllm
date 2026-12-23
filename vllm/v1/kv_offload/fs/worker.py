@@ -10,6 +10,7 @@ from abc import abstractmethod
 from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any, ClassVar
 
 import torch
@@ -68,10 +69,24 @@ class FSOffloadingWorker(OffloadingWorker):
         """How this backend accesses the device KV cache."""
         return KVCacheAccess.IN_PROCESS
 
-    def __init__(self, file_mapper: FileMapper, blocks_per_file: int):
+    def __init__(
+        self,
+        file_mapper: FileMapper,
+        blocks_per_file: int,
+        kv_caches: CanonicalKVCaches,
+    ):
         self._file_mapper = file_mapper
         self._blocks_per_file = blocks_per_file
         self._transfers: dict[int, _Transfer] = {}
+        # A file holds a CPU row, as the FS secondary tier writes it: each
+        # tensor's padded pages, one tensor after another. Per group, the
+        # (start, page size) of each ref's tensor in a file.
+        sizes = [t.page_size_bytes for t in kv_caches.tensors]
+        starts = [blocks_per_file * s for s in accumulate(sizes, initial=0)]
+        self._ref_slots = [
+            [(starts[r.tensor_idx], sizes[r.tensor_idx]) for r in refs]
+            for refs in kv_caches.group_data_refs
+        ]
 
     def _completions(self, job_ids: set[int]) -> Generator[IOCompletion]:
         for job_id in job_ids:
@@ -211,19 +226,15 @@ class FSOffloadingWorker(OffloadingWorker):
                 n_blks = min(capacity, g.group_size - dev_blk)
 
                 ops: list[FileOp] = []
-                for d in range(g.n_data_refs):
+                for d, (start, page) in enumerate(self._ref_slots[g.group_idx]):
                     base = g.dev_ptr_offset + d * g.group_size + dev_blk
-                    blk_size = int(device_ptrs.sizes[base])
                     for b in range(n_blks):
                         idx = base + b
-                        file_offset = (
-                            d * self._blocks_per_file + file_blk_start + b
-                        ) * blk_size
                         ops.append(
                             FileOp(
                                 device_ptr=int(device_ptrs.ptrs[idx]),
                                 size_bytes=int(device_ptrs.sizes[idx]),
-                                file_offset=file_offset,
+                                file_offset=start + (file_blk_start + b) * page,
                             )
                         )
                         total_bytes += int(device_ptrs.sizes[idx])
@@ -251,11 +262,16 @@ class ThreadPoolFSWorker(FSOffloadingWorker):
         self,
         file_mapper: FileMapper,
         blocks_per_file: int,
+        kv_caches: CanonicalKVCaches,
         device: torch.device | None = None,
         max_io_threads: int = DEFAULT_MAX_THREADS,
         pool_initializer=None,
     ):
-        super().__init__(file_mapper=file_mapper, blocks_per_file=blocks_per_file)
+        super().__init__(
+            file_mapper=file_mapper,
+            blocks_per_file=blocks_per_file,
+            kv_caches=kv_caches,
+        )
 
         def _init() -> None:
             if device is not None:
@@ -358,6 +374,7 @@ class DirectIOFSWorker(ThreadPoolFSWorker):
         super().__init__(
             file_mapper=file_mapper,
             blocks_per_file=blocks_per_file,
+            kv_caches=kv_caches,
             device=device,
             max_io_threads=max_io_threads,
         )
